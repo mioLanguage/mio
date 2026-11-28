@@ -63,16 +63,7 @@ int main(int argc,char* argv[]){
 			help(argv[0]),exit(0);
 		string output_file;
 		std::vector<string> input_files,include_paths,link_libs;
-#ifdef _WIN32
-		link_libs.push_back("windows/kernel32.lib");
-		link_libs.push_back("windows/legacy_stdio_definitions.lib");
-		link_libs.push_back("windows/legacy_stdio_wide_specifiers.lib");
-		link_libs.push_back("windows/libcmt.lib");
-		link_libs.push_back("windows/libvcruntime.lib");
-		link_libs.push_back("windows/msvcrt.lib");
-		link_libs.push_back("windows/ntdll.lib");
-		link_libs.push_back("windows/ucrt.lib");
-#endif
+
 		bool emit_asm=false,compile_only=false,static_link=false,release=false;
 		int opt_level=0;
 		std::unordered_map<string,int> macros;
@@ -95,6 +86,17 @@ int main(int argc,char* argv[]){
 			else input_files.push_back(argv[i]);
 		}
 		if(input_files.empty()){help(argv[0]);exit(1);}
+
+#ifdef _WIN32
+		link_libs.push_back("windows/kernel32.lib");
+		link_libs.push_back("windows/legacy_stdio_definitions.lib");
+		link_libs.push_back("windows/legacy_stdio_wide_specifiers.lib");
+		if(static_link)link_libs.push_back("windows/libcmt.lib");
+		link_libs.push_back("windows/libvcruntime.lib");
+		link_libs.push_back("windows/msvcrt.lib");
+		link_libs.push_back("windows/ntdll.lib");
+		link_libs.push_back("windows/ucrt.lib");
+#endif
 		macros["__MIO__"]=1;
 		macros["__MIO_VERSION__"]=307;
 #ifdef _WIN32

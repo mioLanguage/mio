@@ -3702,7 +3702,7 @@ public:
 					addArg("/defaultlib:libvcruntime");
 					addArg("/defaultlib:legacy_stdio_definitions");
 				}else{
-					addArg("/entry:main");
+					addArg("/entry:mainCRTStartup");
 					if(!bundledLibPath.empty()){
 						addArg("/libpath:"+bundledLibPath);
 					}
