@@ -171,7 +171,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          cd src
+          cd mioc
           bash build.sh
           chmod +x ../bin/mioc
           ../bin/mioc --version
@@ -207,7 +207,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cd src
+          cd mioc
           .\build.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ..\bin\mioc.exe --version
