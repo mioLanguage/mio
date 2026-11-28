@@ -252,25 +252,36 @@ inline string mio_type_str(const MioType* type){
 		case MioTypeKind::CHAR: base="char"; break;
 		case MioTypeKind::POINTER:
 			if(type->base_type){
-				base=mio_type_str(type->base_type)+"*";
+				base="*"+mio_type_str(type->base_type);
 			}else{
-				base="void*";
+				base="*void";
 			}
 			break;
 		case MioTypeKind::REFERENCE:
 			if(type->base_type){
-				base=mio_type_str(type->base_type)+"&";
+				base="&";
 				for(int i=1;i<type->ref_count;i++) base+="&";
+				base+=mio_type_str(type->base_type);
 			}else{
-				base="void&";
+				base="&void";
 			}
 			break;
 		case MioTypeKind::RVALUE_REFERENCE:
 			if(type->base_type){
-				base=mio_type_str(type->base_type)+"&&";
+				base="&&";
 				for(int i=1;i<type->ref_count;i++) base+="&";
+				base+=mio_type_str(type->base_type);
 			}else{
-				base="void&&";
+				base="&&void";
+			}
+			break;
+		case MioTypeKind::ARRAY:
+			if(type->base_type){
+				base=mio_type_str(type->base_type)+"[";
+				if(type->array_size>0)base+=std::to_string(type->array_size);
+				base+="]";
+			}else{
+				base="void[]";
 			}
 			break;
 		case MioTypeKind::CLASS:

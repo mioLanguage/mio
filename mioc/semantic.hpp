@@ -2015,7 +2015,16 @@ private:
 			return true;
 		}
 		if(eBase->kind==MioTypeKind::VOID||aBase->kind==MioTypeKind::VOID) return false;
-		if(eBase->kind==MioTypeKind::FUNC||aBase->kind==MioTypeKind::FUNC) return false;
+		if(eBase->kind==MioTypeKind::FUNC||aBase->kind==MioTypeKind::FUNC){
+			MioType* f=(eBase->kind==MioTypeKind::FUNC)?eBase:aBase;
+			MioType* p=(eBase->kind==MioTypeKind::FUNC)?aBase:eBase;
+			if(p->kind==MioTypeKind::POINTER){
+				if(p->base_type&&p->base_type->kind==MioTypeKind::FUNC)
+					return isTypeCompatible(f,p->base_type);
+				return true;
+			}
+			return false;
+		}
 		bool eScalar=(eBase->kind>=MioTypeKind::I8&&eBase->kind<=MioTypeKind::USIZE)
 			||(eBase->kind==MioTypeKind::F32||eBase->kind==MioTypeKind::F64)
 			||eBase->kind==MioTypeKind::BOOL||eBase->kind==MioTypeKind::CHAR
