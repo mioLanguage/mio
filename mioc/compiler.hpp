@@ -3690,8 +3690,8 @@ public:
 				}
 				addArg("/out:"+exePath);
 				addArg("/subsystem:console");
+				addArg("/entry:mainCRTStartup");
 				if(staticLink){
-					addArg("/entry:mainCRTStartup");
 					addArg("/nodefaultlib:msvcrt");
 					addArg("/nodefaultlib:libucrt");
 					if(!bundledLibPath.empty()){
@@ -3702,7 +3702,6 @@ public:
 					addArg("/defaultlib:libvcruntime");
 					addArg("/defaultlib:legacy_stdio_definitions");
 				}else{
-					addArg("/entry:mainCRTStartup");
 					if(!bundledLibPath.empty()){
 						addArg("/libpath:"+bundledLibPath);
 					}
