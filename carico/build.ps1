@@ -21,6 +21,18 @@ Write-Host "gcc version:"
 Write-Host "g++ version:"
 & $GXX --version 2>&1 | ForEach-Object { Write-Host $_ }
 
+Write-Host "cc1 path reported by gcc:"
+& $GCC -print-prog-name=cc1 2>&1 | ForEach-Object { Write-Host $_ }
+Write-Host "cc1.exe files under gcc lib dir:"
+Get-ChildItem "$MSYS\lib\gcc\x86_64-w64-mingw32\*\cc1.exe" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.FullName)" }
+
+Write-Host "Diagnostic: compile trivial C file..."
+"int main(void){return 0;}" | Out-File "$OBJ\hello.c" -Encoding ascii
+$out = & $GCC -c -O2 "$OBJ\hello.c" -o "$OBJ\hello.o" 2>&1
+$code = $LASTEXITCODE
+Write-Host "hello.c compile exit code: $code"
+if ($out) { $out | ForEach-Object { Write-Host $_ } }
+
 Write-Host "Compiling miniz..."
 $MINIZ = @("miniz.c","miniz_zip.c","miniz_tinfl.c")
 $MINIZ_DEFS = @("-DMINIZ_NO_ZLIB_APIS","-DMINIZ_NO_ARCHIVE_WRITING_APIS")
