@@ -223,14 +223,9 @@ jobs:
 
       - name: Setup MSYS2 for carico (Windows)
         if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: ucrt64
-          location: C:\
-          update: true
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-curl
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-curl"
 
       - name: Build carico (Windows)
         if: runner.os == 'Windows'
