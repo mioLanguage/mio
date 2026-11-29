@@ -15,6 +15,7 @@ if (-not (Test-Path $GXX)) {
 }
 $INC = "$MSYS\include"
 $LIB = "$MSYS\lib"
+$env:PATH = "$MSYS\bin;$env:PATH"
 
 Write-Host "gcc version:"
 & $GCC --version 2>&1 | ForEach-Object { Write-Host $_ }
@@ -25,13 +26,6 @@ Write-Host "cc1 path reported by gcc:"
 & $GCC -print-prog-name=cc1 2>&1 | ForEach-Object { Write-Host $_ }
 Write-Host "cc1.exe files under gcc lib dir:"
 Get-ChildItem "$MSYS\lib\gcc\x86_64-w64-mingw32\*\cc1.exe" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.FullName)" }
-
-Write-Host "Diagnostic: compile trivial C file..."
-"int main(void){return 0;}" | Out-File "$OBJ\hello.c" -Encoding ascii
-$out = & $GCC -c -O2 "$OBJ\hello.c" -o "$OBJ\hello.o" 2>&1
-$code = $LASTEXITCODE
-Write-Host "hello.c compile exit code: $code"
-if ($out) { $out | ForEach-Object { Write-Host $_ } }
 
 Write-Host "Compiling miniz..."
 $MINIZ = @("miniz.c","miniz_zip.c","miniz_tinfl.c")
@@ -70,10 +64,31 @@ if ($code -ne 0) {
 Remove-Item "$OBJ" -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "Build successful: $BIN\carico.exe"
 
-$curlDll = Get-ChildItem "$MSYS\bin\libcurl-*.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($curlDll) {
-	Copy-Item $curlDll.FullName "$BIN\" -Force
-	Write-Host "Copied $($curlDll.Name) to bin"
+$deps=@(
+	"libcurl-*.dll",
+	"libwinpthread-*.dll",
+	"libbrotlidec.dll",
+	"libbrotlicommon.dll",
+	"libidn2-*.dll",
+	"libiconv-*.dll",
+	"libintl-*.dll",
+	"libunistring-*.dll",
+	"libnghttp2-*.dll",
+	"libnghttp3-*.dll",
+	"libngtcp2-*.dll",
+	"libngtcp2_crypto_ossl-*.dll",
+	"libpsl-*.dll",
+	"libssh2-*.dll",
+	"libzstd.dll",
+	"libcrypto-*-x64.dll",
+	"libssl-*-x64.dll",
+	"zlib1.dll"
+)
+foreach($pat in $deps){
+	Get-ChildItem "$MSYS\bin\$pat" -ErrorAction SilentlyContinue|ForEach-Object{
+		Copy-Item $_.FullName "$BIN\" -Force
+		Write-Host "Copied $($_.Name) to bin"
+	}
 }
 
 $caBundle = Get-ChildItem "$MSYS\etc\ssl\certs\ca-bundle.crt" -ErrorAction SilentlyContinue | Select-Object -First 1
