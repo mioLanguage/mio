@@ -16,24 +16,44 @@ if (-not (Test-Path $GXX)) {
 $INC = "$MSYS\include"
 $LIB = "$MSYS\lib"
 
+Write-Host "gcc version:"
+& $GCC --version 2>&1 | ForEach-Object { Write-Host $_ }
+Write-Host "g++ version:"
+& $GXX --version 2>&1 | ForEach-Object { Write-Host $_ }
+
 Write-Host "Compiling miniz..."
 $MINIZ = @("miniz.c","miniz_zip.c","miniz_tinfl.c")
 $MINIZ_DEFS = @("-DMINIZ_NO_ZLIB_APIS","-DMINIZ_NO_ARCHIVE_WRITING_APIS")
 $mzobjs = @()
 foreach ($mz in $MINIZ) {
 	$mzobj = Join-Path $OBJ ($mz -replace '\.c$','.o')
-	& $GCC -c -O2 -I"$SRC\vendor" @MINIZ_DEFS "$SRC\vendor\$mz" -o $mzobj
-	if ($LASTEXITCODE -ne 0) { Write-Host "Failed to compile $mz"; exit 1 }
+	$out = & $GCC -c -O2 -I"$SRC\vendor" @MINIZ_DEFS "$SRC\vendor\$mz" -o $mzobj 2>&1
+	$code = $LASTEXITCODE
+	if ($code -ne 0) {
+		Write-Host "Failed to compile $mz (exit code $code)"
+		if ($out) { $out | ForEach-Object { Write-Host $_ } }
+		exit 1
+	}
 	$mzobjs += $mzobj
 }
 
 Write-Host "Compiling main.cpp..."
-& $GXX -std=c++17 -O2 -I"$SRC" -I"$INC" -c "$SRC\main.cpp" -o "$OBJ\main.o"
-if ($LASTEXITCODE -ne 0) { Write-Host "Failed to compile main.cpp"; exit 1 }
+$out = & $GXX -std=c++17 -O2 -I"$SRC" -I"$INC" -c "$SRC\main.cpp" -o "$OBJ\main.o" 2>&1
+$code = $LASTEXITCODE
+if ($code -ne 0) {
+	Write-Host "Failed to compile main.cpp (exit code $code)"
+	if ($out) { $out | ForEach-Object { Write-Host $_ } }
+	exit 1
+}
 
 Write-Host "Linking carico.exe..."
-& $GXX $mzobjs "$OBJ\main.o" -o "$BIN\carico.exe" -L"$LIB" -lcurl -static-libgcc -static-libstdc++
-if ($LASTEXITCODE -ne 0) { Write-Host "Link failed"; exit 1 }
+$out = & $GXX $mzobjs "$OBJ\main.o" -o "$BIN\carico.exe" -L"$LIB" -lcurl -static-libgcc -static-libstdc++ 2>&1
+$code = $LASTEXITCODE
+if ($code -ne 0) {
+	Write-Host "Link failed (exit code $code)"
+	if ($out) { $out | ForEach-Object { Write-Host $_ } }
+	exit 1
+}
 
 Remove-Item "$OBJ" -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "Build successful: $BIN\carico.exe"
