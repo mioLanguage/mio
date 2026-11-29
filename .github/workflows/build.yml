@@ -225,7 +225,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          C:\msys64\usr\bin\bash.exe -lc "pacman -Syu --noconfirm --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-curl"
+          C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-curl"
           $code = $LASTEXITCODE
           if ($code -ne 0) { Write-Host "pacman failed with exit code $code"; exit $code }
           Write-Host "Installed gcc version:"
