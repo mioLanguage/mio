@@ -112,7 +112,7 @@ int main(int argc,char* argv[]){
 		link_libs.push_back("windows/ucrt.lib");
 #endif
 		macros["__MIO__"]=1;
-		macros["__MIO_VERSION__"]=30801;
+		macros["__MIO_VERSION__"]=30802;
 #ifdef _WIN32
 		macros["_WIN32"]=1;
 		macros["_WIN64"]=(sizeof(void*)>=8)?1:0;
