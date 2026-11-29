@@ -64,7 +64,7 @@ public:
 		if(base_type) delete base_type;
 		for(auto* p:param_types) delete p;
 	}
-	MioType(const MioType& other){
+	void copyFrom(const MioType& other){
 		kind=other.kind;
 		name=other.name;
 		array_size=other.array_size;
@@ -81,26 +81,15 @@ public:
 			param_types.push_back(new MioType(*p));
 		}
 	}
+	MioType(const MioType& other){
+		copyFrom(other);
+	}
 	MioType& operator=(const MioType& other){
 		if(this==&other) return *this;
 		if(base_type){ delete base_type; base_type=nullptr; }
 		for(auto* p:param_types){ delete p; }
 		param_types.clear();
-		kind=other.kind;
-		name=other.name;
-		array_size=other.array_size;
-		ref_count=other.ref_count;
-		line=other.line;
-		col=other.col;
-		filename=other.filename;
-		is_const=other.is_const;
-		is_variadic=other.is_variadic;
-		value_args=other.value_args;
-		arg_order=other.arg_order;
-		base_type=other.base_type ? new MioType(*other.base_type):nullptr;
-		for(auto* p:other.param_types){
-			param_types.push_back(new MioType(*p));
-		}
+		copyFrom(other);
 		return *this;
 	}
 	MioType(MioType&& other) noexcept
@@ -134,32 +123,6 @@ public:
 		other.base_type=nullptr;
 		other.filename=nullptr;
 		return *this;
-	}
-	const char* c_name() const{
-		switch(kind){
-			case MioTypeKind::VOID:    return "void";
-			case MioTypeKind::I8:      return "int8_t";
-			case MioTypeKind::I16:     return "int16_t";
-			case MioTypeKind::I32:     return "int32_t";
-			case MioTypeKind::I64:     return "int64_t";
-			case MioTypeKind::I128:    return "__int128_t";
-			case MioTypeKind::U8:      return "uint8_t";
-			case MioTypeKind::U16:     return "uint16_t";
-			case MioTypeKind::U32:     return "uint32_t";
-			case MioTypeKind::U64:     return "uint64_t";
-			case MioTypeKind::U128:    return "__uint128_t";
-			case MioTypeKind::USIZE:   return "size_t";
-			case MioTypeKind::ISIZE:   return "ssize_t";
-			case MioTypeKind::F32:     return "float";
-			case MioTypeKind::F64:     return "double";
-			case MioTypeKind::BOOL:    return "bool";
-			case MioTypeKind::CHAR:    return "char";
-			case MioTypeKind::CLASS:
-			case MioTypeKind::ENUM:
-			case MioTypeKind::UNION:
-				return name.empty() ? "void":name.c_str();
-			default: return "void";
-		}
 	}
 };
 inline MioType* mio_type_new(MioTypeKind kind){
@@ -217,13 +180,6 @@ inline MioType* mio_type_new_reference(MioType* base,bool is_rvalue){
 }
 inline void mio_type_free(MioType* type){
 	delete type;
-}
-inline const char* mio_type_c_name(const MioType* type){
-	if(!type){
-		fprintf(stderr,"error: mio_type_c_name called with null type\n");
-		return "";
-	}
-	return type->c_name();
 }
 inline string mio_type_str(const MioType* type){
 	if(!type){

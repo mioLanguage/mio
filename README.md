@@ -88,7 +88,7 @@ mioc hello.mio -D DEBUG
 mio 自带系统宏和构架宏，当前版本宏的定义如下：
 ```cpp
 		macros["__MIO__"]=1;
-		macros["__MIO_VERSION__"]=307;
+		macros["__MIO_VERSION__"]=30801;
 #ifdef _WIN32
 		macros["_WIN32"]=1;
 		macros["_WIN64"]=(sizeof(void*)>=8)?1:0;

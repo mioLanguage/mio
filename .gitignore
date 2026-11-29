@@ -9,6 +9,7 @@
 
 *.ll
 test*.mio
+*test*
 *.s
 
 # LLVM build

@@ -39,7 +39,6 @@ LLD_HAS_DRIVER(macho);
 #include<string>
 #include<cstdio>
 #include<cstdlib>
-#include<optional>
 #include<unordered_map>
 #include<unordered_set>
 #include<fstream>
@@ -75,9 +74,7 @@ class Compiler{
 	std::unordered_set<string>unionNames;
 	std::unordered_map<string,string>enumVariantMap;
 	std::unordered_map<string,int>enumVariantValues;
-	std::unordered_map<string,std::vector<std::pair<string,llvm::Function*>>>classVTable;
 	std::unordered_map<string,string>classBaseMap;
-	std::unordered_map<string,string>classBaseAccessMap;
 	std::unordered_map<string,string>classDestructorMap;
 	std::unordered_map<string,llvm::StructType*>classVTableTypes;
 	std::unordered_map<string,llvm::GlobalVariable*>classVTableGlobals;
@@ -550,72 +547,6 @@ class Compiler{
 		}
 		return nullptr;
 	}
-	void genDecl(AstNode* node){
-		if(!node) return;
-		switch(node->kind){
-			case AstNodeKind::BLOCK:
-				for(auto* stmt:node->block.stmts){
-					genDecl(stmt);
-				}
-				break;
-			case AstNodeKind::VAR_DECL:		genGlobalVar(node);break;
-			case AstNodeKind::CONST_DECL:	genGlobalVar(node);break;
-			case AstNodeKind::FUNC_DEF:		genFuncDef(node);break;
-			case AstNodeKind::ENUM_DEF:		genEnumDef(node);break;
-			case AstNodeKind::UNION_DEF:	genUnionDef(node);break;
-			case AstNodeKind::CLASS_DEF:	genClassDef(node);break;
-			case AstNodeKind::TEMPLATE_DEF:	break;
-			case AstNodeKind::NAMESPACE_DEF:{
-				string savedNs=currentNamespace;
-				if(!currentNamespace.empty())
-					currentNamespace=currentNamespace+"::"+node->namespace_def.name;
-				else
-					currentNamespace=node->namespace_def.name;
-				for(auto* decl:node->namespace_def.body){
-					genDecl(decl);
-				}
-				currentNamespace=savedNs;
-				break;
-			}
-			case AstNodeKind::NAMESPACE_IMPORT:{
-				string ns=node->namespace_import.namespace_name;
-				importedNamespaces.insert(ns);
-				break;
-			}
-			case AstNodeKind::IMPORT:
-				break;
-			default:break;
-		}
-	}
-	
-	void declareFuncForward(AstNode* node){
-		if(!node)return;
-		switch(node->kind){
-			case AstNodeKind::FUNC_DEF:
-				declareFunc(node);
-				break;
-			case AstNodeKind::BLOCK:
-				for(auto* stmt:node->block.stmts){
-					declareFuncForward(stmt);
-				}
-				break;
-			case AstNodeKind::NAMESPACE_DEF:{
-				string savedNs=currentNamespace;
-				if(!currentNamespace.empty())
-					currentNamespace=currentNamespace+"::"+node->namespace_def.name;
-				else
-					currentNamespace=node->namespace_def.name;
-				for(auto* decl:node->namespace_def.body){
-					declareFuncForward(decl);
-				}
-				currentNamespace=savedNs;
-				break;
-			}
-			case AstNodeKind::IMPORT:
-				break;
-			default:break;
-		}
-	}
 	void declareAll(AstNode* node){
 		if(!node)return;
 		switch(node->kind){
@@ -624,17 +555,14 @@ class Compiler{
 				string mangled=mangleName(node->class_def.name);
 				for(auto* m:node->class_def.methods){
 					if(m->kind==AstNodeKind::FUNC_DEF){
-						m->func_def.class_name=mangled;
-						declareMethod(m,mangled);
+						registerClassMethod(m,mangled);
 					}
 				}
 				for(auto* ctor:node->class_def.constructors){
-					ctor->func_def.class_name=mangled;
-					declareMethod(ctor,mangled);
+					registerClassMethod(ctor,mangled);
 				}
 				if(node->class_def.destructor){
-					node->class_def.destructor->func_def.class_name=mangled;
-					declareMethod(node->class_def.destructor,mangled);
+					registerClassMethod(node->class_def.destructor,mangled);
 				}
 				string savedNs=currentNamespace;
 				for(auto* nc:node->class_def.nested_classes){
@@ -896,10 +824,10 @@ class Compiler{
 		auto* gv=new llvm::GlobalVariable(*mod,ty,gvIsConst,llvm::GlobalValue::InternalLinkage,init,mangled);
 		globalVars[mangled]=gv;
 		if(needRuntimeInit){
-			genRuntimeGlobalInit(decl,gv,mangled,mt,ty,initExpr);
+			genRuntimeGlobalInit(gv,mangled,ty,initExpr);
 		}
 	}
-	void genRuntimeGlobalInit(AstNode* decl,llvm::GlobalVariable* gv,const string& mangled,MioType* mt,llvm::Type* ty,AstNode* initExpr){
+	void genRuntimeGlobalInit(llvm::GlobalVariable* gv,const string& mangled,llvm::Type* ty,AstNode* initExpr){
 		string ctorName="__global_init_"+mangled+"_"+std::to_string(globalCtors.size());
 		auto* ctorTy=llvm::FunctionType::get(llvm::Type::getVoidTy(ctx),false);
 		auto* ctorFn=llvm::Function::Create(ctorTy,llvm::GlobalValue::InternalLinkage,ctorName,mod.get());
@@ -941,16 +869,15 @@ class Compiler{
 		auto* arr=llvm::ConstantArray::get(arrTy,ctorEntries);
 		new llvm::GlobalVariable(*mod,arrTy,false,llvm::GlobalValue::AppendingLinkage,arr,"llvm.global_ctors");
 	}
-	llvm::Function* declareFunc(AstNode* def){
-		if(!def)return nullptr;
-		string name=def->func_def.name;
-		bool isMethod=!def->func_def.class_name.empty();
+	llvm::FunctionType* buildFuncSignature(AstNode* def,bool& isMethod,bool& isCtor,string& name){
+		name=def->func_def.name;
+		isMethod=!def->func_def.class_name.empty();
 		string shortClassName=def->func_def.class_name;
 		{
 			auto pos=shortClassName.rfind("::");
 			if(pos!=string::npos)shortClassName=shortClassName.substr(pos+2);
 		}
-		bool isCtor=isMethod&&def->func_def.name==shortClassName;
+		isCtor=isMethod&&def->func_def.name==shortClassName;
 		llvm::Type* retTy=nullptr;
 		if(isCtor){
 			retTy=llvm::Type::getVoidTy(ctx);
@@ -961,12 +888,7 @@ class Compiler{
 		}
 		std::vector<llvm::Type*> paramTys;
 		if(isMethod&&!def->func_def.is_static){
-			auto stit=classTypes.find(def->func_def.class_name);
-			if(stit!=classTypes.end()){
-				paramTys.push_back(llvm::PointerType::get(ctx,0));
-			}else{
-				paramTys.push_back(llvm::PointerType::get(ctx,0));
-			}
+			paramTys.push_back(llvm::PointerType::get(ctx,0));
 		}
 		for(auto& p:def->func_def.params){
 			llvm::Type* pt;
@@ -979,7 +901,13 @@ class Compiler{
 			}
 			paramTys.push_back(pt);
 		}
-		auto* ft=llvm::FunctionType::get(retTy,paramTys,def->func_def.is_variadic);
+		return llvm::FunctionType::get(retTy,paramTys,def->func_def.is_variadic);
+	}
+	llvm::Function* declareFunc(AstNode* def){
+		if(!def)return nullptr;
+		string name;
+		bool isMethod,isCtor;
+		auto* ft=buildFuncSignature(def,isMethod,isCtor,name);
 		string mangledName=name;
 		if(isMethod&&!def->func_def.is_static){
 			string fullClassName=def->func_def.class_name;
@@ -988,12 +916,7 @@ class Compiler{
 			}
 			mangledName=fullClassName+"::"+name;
 			if((isCtor&&def->func_def.params.size()>0)||def->func_def.is_operator||def->func_def.is_literal_operator){
-				mangledName+="(";
-				for(size_t i=0;i<def->func_def.params.size();i++){
-					if(i>0)mangledName+=",";
-					mangledName+=mio_type_str(def->func_def.params[i].type);
-				}
-				mangledName+=")";
+				appendParamMangle(mangledName,def->func_def.params);
 			}
 		}else if(isMethod&&def->func_def.is_static){
 			string fullClassName=def->func_def.class_name;
@@ -1005,22 +928,12 @@ class Compiler{
 			mangledName=currentNamespace+"::"+name;
 			namespaceMembers[name]=mangledName;
 			if(def->func_def.is_literal_operator){
-				mangledName+="(";
-				for(size_t i=0;i<def->func_def.params.size();i++){
-					if(i>0)mangledName+=",";
-					mangledName+=mio_type_str(def->func_def.params[i].type);
-				}
-				mangledName+=")";
+				appendParamMangle(mangledName,def->func_def.params);
 			}
 		}else if(!isMethod&&currentNamespace.empty()&&!def->func_def.is_extern&&name!="main"){
 			mangledName="global::"+name;
 			if(def->func_def.is_literal_operator){
-				mangledName+="(";
-				for(size_t i=0;i<def->func_def.params.size();i++){
-					if(i>0)mangledName+=",";
-					mangledName+=mio_type_str(def->func_def.params[i].type);
-				}
-				mangledName+=")";
+				appendParamMangle(mangledName,def->func_def.params);
 			}
 		}
 		llvm::Function* fn=nullptr;
@@ -1028,10 +941,6 @@ class Compiler{
 		if(fnIt!=funcDecls.end()){
 			fn=fnIt->second;
 		}else{
-			if(funcDecls.count(mangledName)&&!def->func_def.is_extern&&!def->func_def.is_pure_virtual){
-				error(def,"internal error: redefinition of function '"+mangledName+"'");
-				return nullptr;
-			}
 			fn=llvm::Function::Create(ft,llvm::Function::ExternalLinkage,0,mangledName,mod.get());
 			funcDecls[mangledName]=fn;
 		}
@@ -1245,22 +1154,24 @@ class Compiler{
 			classFieldTypes[mangled][f.name]=mio_type_clone(f.type);
 		}
 	}
+	void registerClassMethod(AstNode* method,const string& mangled){
+		method->func_def.class_name=mangled;
+		declareMethod(method);
+	}
 	void declareClassMethods(AstNode* def){
 		if(!def) return;
-		string name=def->class_def.name;
-		string mangled=mangleName(name);
 		for(auto* m:def->class_def.methods){
 			if(m->kind==AstNodeKind::FUNC_DEF){
-				declareMethod(m,mangled);
+				declareMethod(m);
 			}
 		}
 		for(auto* ctor:def->class_def.constructors){
 			if(ctor->kind==AstNodeKind::FUNC_DEF){
-				declareMethod(ctor,mangled);
+				declareMethod(ctor);
 			}
 		}
 		if(def->class_def.destructor){
-			declareMethod(def->class_def.destructor,mangled);
+			declareMethod(def->class_def.destructor);
 		}
 	}
 	void setupClassFields(AstNode* def){
@@ -1285,7 +1196,6 @@ class Compiler{
 		}
 		if(!def->class_def.base_name.empty()){
 			classBaseMap[mangled]=base_mangled;
-			classBaseAccessMap[mangled]=def->class_def.base_access.empty()?"private":def->class_def.base_access;
 		}
 		classVTableOrder[mangled].clear();
 		if(!def->class_def.base_name.empty()){
@@ -1365,19 +1275,16 @@ class Compiler{
 		string mangled=mangleName(name);
 		for(auto* m:def->class_def.methods){
 			if(m->kind==AstNodeKind::FUNC_DEF){
-				m->func_def.class_name=mangled;
-				declareMethod(m,mangled);
+				registerClassMethod(m,mangled);
 			}
 		}
 		if(!def->class_def.constructors.empty()){
 			for(auto* ctor:def->class_def.constructors){
-				ctor->func_def.class_name=mangled;
-				declareMethod(ctor,mangled);
+				registerClassMethod(ctor,mangled);
 			}
 		}
 		if(def->class_def.destructor){
-			def->class_def.destructor->func_def.class_name=mangled;
-			declareMethod(def->class_def.destructor,mangled);
+			registerClassMethod(def->class_def.destructor,mangled);
 		}
 		for(auto* m:def->class_def.methods){
 			if(m->kind==AstNodeKind::FUNC_DEF){
@@ -1406,45 +1313,11 @@ class Compiler{
 		}
 		filename=savedFilename;
 	}
-	void declareMethod(AstNode* def,const string& classMangled){
+	void declareMethod(AstNode* def){
 		if(!def) return;
-		string name=def->func_def.name;
-		bool isMethod=!def->func_def.class_name.empty();
-		string shortClassName=def->func_def.class_name;
-		{
-			auto pos=shortClassName.rfind("::");
-			if(pos!=string::npos)shortClassName=shortClassName.substr(pos+2);
-		}
-		bool isCtor=isMethod&&def->func_def.name==shortClassName;
-		llvm::Type* retTy=nullptr;
-		if(isCtor){
-			retTy=llvm::Type::getVoidTy(ctx);
-		}else{
-			retTy=convertType(def->func_def.return_type);
-			if(def->func_def.return_type&&def->func_def.return_type->kind==MioTypeKind::FUNC)
-				retTy=llvm::PointerType::get(ctx,0);
-		}
-		std::vector<llvm::Type*> paramTys;
-		if(isMethod&&!def->func_def.is_static){
-			auto stit=classTypes.find(def->func_def.class_name);
-			if(stit!=classTypes.end()){
-				paramTys.push_back(llvm::PointerType::get(ctx,0));
-			}else{
-				paramTys.push_back(llvm::PointerType::get(ctx,0));
-			}
-		}
-		for(auto& p:def->func_def.params){
-			llvm::Type* pt;
-			if(p.type&&p.type->kind==MioTypeKind::ARRAY&&p.type->array_size>0)
-				pt=llvm::PointerType::get(ctx,0);
-			else{
-				pt=convertType(p.type);
-				if(p.type&&p.type->kind==MioTypeKind::FUNC)
-					pt=llvm::PointerType::get(ctx,0);
-			}
-			paramTys.push_back(pt);
-		}
-		auto* ft=llvm::FunctionType::get(retTy,paramTys,def->func_def.is_variadic);
+		string name;
+		bool isMethod,isCtor;
+		auto* ft=buildFuncSignature(def,isMethod,isCtor,name);
 		string mangledName=name;
 		if(isMethod&&!def->func_def.is_static){
 			string fullClassName=def->func_def.class_name;
@@ -1453,20 +1326,10 @@ class Compiler{
 			}
 			mangledName=fullClassName+"::"+name;
 			if(isCtor&&def->func_def.params.size()>0){
-				mangledName+="(";
-				for(size_t i=0;i<def->func_def.params.size();i++){
-					if(i>0)mangledName+=",";
-					mangledName+=mio_type_str(def->func_def.params[i].type);
-				}
-				mangledName+=")";
+				appendParamMangle(mangledName,def->func_def.params);
 			}
 			if(def->func_def.is_operator){
-				mangledName+="(";
-				for(size_t i=0;i<def->func_def.params.size();i++){
-					if(i>0)mangledName+=",";
-					mangledName+=mio_type_str(def->func_def.params[i].type);
-				}
-				mangledName+=")";
+				appendParamMangle(mangledName,def->func_def.params);
 			}
 		}else if(isMethod&&def->func_def.is_static){
 			string fullClassName=def->func_def.class_name;
@@ -1499,20 +1362,10 @@ class Compiler{
 			}
 			mangledName=fullClassName+"::"+def->func_def.name;
 			if(isCtor&&def->func_def.params.size()>0){
-				mangledName+="(";
-				for(size_t i=0;i<def->func_def.params.size();i++){
-					if(i>0)mangledName+=",";
-					mangledName+=mio_type_str(def->func_def.params[i].type);
-				}
-				mangledName+=")";
+				appendParamMangle(mangledName,def->func_def.params);
 			}
 			if(def->func_def.is_operator){
-				mangledName+="(";
-				for(size_t i=0;i<def->func_def.params.size();i++){
-					if(i>0)mangledName+=",";
-					mangledName+=mio_type_str(def->func_def.params[i].type);
-				}
-				mangledName+=")";
+				appendParamMangle(mangledName,def->func_def.params);
 			}
 		}else if(isMethod&&def->func_def.is_static){
 			string fullClassName=def->func_def.class_name;
@@ -1564,7 +1417,6 @@ class Compiler{
 			vtableFieldTys.push_back(llvm::PointerType::get(ctx,0));
 			vtableEntries.push_back(fn);
 			vtableFuncTypes.push_back(fn->getFunctionType());
-			classVTable[className].push_back({vname,fn});
 		}
 		auto* vtableTy=llvm::StructType::create(ctx,vtableFieldTys,className+"_vtable");
 		classVTableTypes[className]=vtableTy;
@@ -1694,8 +1546,8 @@ class Compiler{
 			case AstNodeKind::EXPR_STMT:	genExprStmt(stmt);break;
 			case AstNodeKind::ASSIGN_EXPR:	genAssign(stmt);break;
 			case AstNodeKind::BLOCK:		genBlock(stmt);break;
-			case AstNodeKind::BREAK_STMT:	genBreakStmt(stmt);break;
-			case AstNodeKind::CONTINUE_STMT:genContinueStmt(stmt);break;
+			case AstNodeKind::BREAK_STMT:	genBreakStmt();break;
+			case AstNodeKind::CONTINUE_STMT:genContinueStmt();break;
 			case AstNodeKind::GOTO_STMT:	genGotoStmt(stmt);break;
 			case AstNodeKind::LABEL_STMT:	genLabelStmt(stmt);break;
 			default:{
@@ -1878,10 +1730,10 @@ class Compiler{
 		locals=savedLocals;
 		localMioTypes=savedMioTypes;
 	}
-	void genBreakStmt(AstNode* stmt){
+	void genBreakStmt(){
 		if(!breakStack.empty())b.CreateBr(breakStack.back());
 	}
-	void genContinueStmt(AstNode* stmt){
+	void genContinueStmt(){
 		if(!continueStack.empty())b.CreateBr(continueStack.back());
 	}
 	void genGotoStmt(AstNode* stmt){
@@ -2154,7 +2006,6 @@ class Compiler{
 					if(ftit!=classFieldTypes.end()){
 						auto fti=ftit->second.find(node->member.member);
 						if(fti!=ftit->second.end()){
-							llvm::Type* fieldTy=convertType(fti->second);
 							gep=b.CreateBitCast(gep,llvm::PointerType::get(ctx,0));
 						}
 					}
@@ -2664,7 +2515,6 @@ class Compiler{
 				string ctorName=calleeName+"::"+className;
 				unsigned expectedArgs=1+node->call.args.size();
 				llvm::Function* ctor=nullptr;
-				int matchCount=0;
 				std::vector<llvm::Function*> candidates;
 				for(auto& f:mod->functions()){
 					string fnName=f.getName().str();
@@ -3586,7 +3436,7 @@ public:
 		llvm::ModulePassManager MPM=PB.buildPerModuleDefaultPipeline(level);
 		MPM.run(*mod,MAM);
 	}
-	bool emitObject(const string& path){
+	bool emitToFile(const string& path,LLVMCodeGenFileType fileType,const char* kindName){
 		LLVMInitializeAllTargetInfos();
 		LLVMInitializeAllTargets();
 		LLVMInitializeAllTargetMCs();
@@ -3618,8 +3468,8 @@ public:
 		auto* targetMachine=reinterpret_cast<llvm::TargetMachine*>(tm);
 		mod->setDataLayout(targetMachine->createDataLayout());
 		mod->setTargetTriple(llvm::Triple(targetTriple));
-		if(LLVMTargetMachineEmitToFile(tm,reinterpret_cast<LLVMModuleRef>(mod.get()),const_cast<char*>(path.c_str()),LLVMObjectFile,&errMsg)){
-			fprintf(stderr,"error: failed to emit object file '%s': %s\n",path.c_str(),errMsg?errMsg:"unknown emit error");
+		if(LLVMTargetMachineEmitToFile(tm,reinterpret_cast<LLVMModuleRef>(mod.get()),const_cast<char*>(path.c_str()),fileType,&errMsg)){
+			fprintf(stderr,"error: failed to emit %s file '%s': %s\n",kindName,path.c_str(),errMsg?errMsg:"unknown emit error");
 			if(errMsg)LLVMDisposeErrorMessage(errMsg);
 			LLVMDisposeTargetMachine(tm);
 			return false;
@@ -3627,46 +3477,11 @@ public:
 		LLVMDisposeTargetMachine(tm);
 		return true;
 	}
+	bool emitObject(const string& path){
+		return emitToFile(path,LLVMObjectFile,"object");
+	}
 	bool emitAssembly(const string& path){
-		LLVMInitializeAllTargetInfos();
-		LLVMInitializeAllTargets();
-		LLVMInitializeAllTargetMCs();
-		LLVMInitializeAllAsmPrinters();
-		LLVMInitializeAllAsmParsers();
-		string targetTriple=llvm::sys::getProcessTriple();
-		char* errMsg=nullptr;
-		LLVMTargetRef targetRef=nullptr;
-		if(LLVMGetTargetFromTriple(targetTriple.c_str(),&targetRef,&errMsg)){
-			fprintf(stderr,"error: failed to get target for triple '%s': %s\n",targetTriple.c_str(),errMsg?errMsg:"unknown target error");
-			if(errMsg)LLVMDisposeErrorMessage(errMsg);
-			return false;
-		}
-		LLVMCodeGenOptLevel cgLevel=LLVMCodeGenLevelDefault;
-		switch(optLevel){
-			case 0: cgLevel=LLVMCodeGenLevelNone;break;
-			case 1: cgLevel=LLVMCodeGenLevelLess;break;
-			case 2: cgLevel=LLVMCodeGenLevelDefault;break;
-			case 3: cgLevel=LLVMCodeGenLevelAggressive;break;
-			default: cgLevel=LLVMCodeGenLevelDefault;break;
-		}
-		LLVMTargetMachineRef tm=LLVMCreateTargetMachine(
-			targetRef,targetTriple.c_str(),"generic","",
-			cgLevel,LLVMRelocPIC,LLVMCodeModelDefault);
-		if(!tm){
-			fprintf(stderr,"error: cannot create target machine for triple '%s'\n",targetTriple.c_str());
-			return false;
-		}
-		auto* targetMachine=reinterpret_cast<llvm::TargetMachine*>(tm);
-		mod->setDataLayout(targetMachine->createDataLayout());
-		mod->setTargetTriple(llvm::Triple(targetTriple));
-		if(LLVMTargetMachineEmitToFile(tm,reinterpret_cast<LLVMModuleRef>(mod.get()),const_cast<char*>(path.c_str()),LLVMAssemblyFile,&errMsg)){
-			fprintf(stderr,"error: failed to emit assembly file '%s': %s\n",path.c_str(),errMsg?errMsg:"unknown emit error");
-			if(errMsg)LLVMDisposeErrorMessage(errMsg);
-			LLVMDisposeTargetMachine(tm);
-			return false;
-		}
-		LLVMDisposeTargetMachine(tm);
-		return true;
+		return emitToFile(path,LLVMAssemblyFile,"assembly");
 	}
 	bool linkExecutable(const string& objPath,const string& exePath,bool staticLink=false,const std::vector<string>& linkLibs={},const string& bundledLibPath=""){
 		std::vector<string> files;
@@ -3758,12 +3573,16 @@ public:
 #ifdef _WIN32
 		return ".exe";
 #else
-#ifdef __APPLE__
-		return "";
-#else
 		return "";
 #endif
-#endif
+	}
+	static void appendParamMangle(string& name,const std::vector<Param>& params){
+		name+="(";
+		for(size_t i=0;i<params.size();i++){
+			if(i>0)name+=",";
+			name+=mio_type_str(params[i].type);
+		}
+		name+=")";
 	}
 	static bool isObjectFile(const string& path){
 		return path.size()>2&&path.substr(path.size()-2)==".o";
@@ -3785,7 +3604,8 @@ public:
 		bool compile_only=false,
 		bool static_link=false,
 		bool release=false,
-		int opt_level=0
+		int opt_level=0,
+		const std::unordered_map<string,string>& extern_modules=std::unordered_map<string,string>()
 	){
 		g_error_count=0;
 		optLevel=opt_level;
@@ -3812,7 +3632,7 @@ public:
 		}
 		file.close();
 		Lexer lexer(source,input_file,macros);
-		Parser parser(&lexer,input_file,include_paths);
+		Parser parser(&lexer,input_file,include_paths,extern_modules);
 		AstNode* program=parser.parse();
 		if(!program) return false;
 		if(g_error_count){

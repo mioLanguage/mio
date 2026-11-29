@@ -7,11 +7,11 @@
 #include<vector>
 #include<unordered_set>
 #include<unordered_map>
+#include<sstream>
 #include<cstdio>
 static int g_error_count=0;
 using std::string;
 #include<cstdlib>
-#include<cstring>
 extern FilenamePool g_filename_pool;
 class Parser{
 public:
@@ -25,7 +25,8 @@ public:
 	std::unordered_set<string> class_names;
 	std::unordered_map<string,std::unordered_map<string,bool>> class_virtual_methods;
 	std::unordered_map<string,std::unordered_set<string>> class_method_names;
-	Parser(Lexer* l,const string& f,const std::vector<string>& paths):lexer(l),filename(f),include_paths(paths){
+	std::unordered_map<string,string> extern_modules;
+	Parser(Lexer* l,const string& f,const std::vector<string>& paths,const std::unordered_map<string,string>& ext_mods=std::unordered_map<string,string>()):lexer(l),filename(f),include_paths(paths),extern_modules(ext_mods){
 		cur=lexer->current;
 		peek=lexer->peek();
 	}
@@ -53,6 +54,12 @@ private:
 			error(cur->lexeme);
 		else
 			error("expected  '"+expected+"',got '"+tok_name(cur)+"'");
+	}
+	void registerMethodName(const string& name,AstNode* method){
+		if(!method->func_def.is_operator&&class_method_names[name].count(method->func_def.name)){
+			error("method '"+method->func_def.name+"' is already defined in class '"+name+"'");
+		}
+		class_method_names[name].insert(method->func_def.name);
 	}
 	void advance(){
 		cur=lexer->next();
@@ -185,6 +192,68 @@ private:
 		}
 		return "";
 	}
+	static string trim_str(const string& s){
+		size_t a=s.find_first_not_of(" \t\r\n");
+		if(a==string::npos)return "";
+		size_t b=s.find_last_not_of(" \t\r\n");
+		return s.substr(a,b-a+1);
+	}
+	string main_file_of_dir(const string& dir){
+		string cfg=join_path(dir,"carico.toml");
+		if(!file_exists(cfg))return "";
+		string content=read_file_content(cfg);
+		std::istringstream ss(content);
+		string line;
+		bool in_package=false;
+		while(std::getline(ss,line)){
+			string t=trim_str(line);
+			if(t.empty()||t[0]=='#')continue;
+			if(t[0]=='['){in_package=(t=="[package]");continue;}
+			if(!in_package)continue;
+			size_t eq=t.find('=');
+			if(eq==string::npos)continue;
+			string key=trim_str(t.substr(0,eq));
+			if(key!="main")continue;
+			string val=trim_str(t.substr(eq+1));
+			if(val.size()>=2&&val.front()=='"'&&val.back()=='"')
+				return val.substr(1,val.size()-2);
+			if(val.size()>=2&&val.front()=='\''&&val.back()=='\'')
+				return val.substr(1,val.size()-2);
+		}
+		return "";
+	}
+	string resolve_module_file(const string& name,const string& subp){
+		auto it=extern_modules.find(name);
+		if(it==extern_modules.end())return "";
+		const string& base=it->second;
+		if(subp.empty()){
+			if(base.size()>4&&base.substr(base.size()-4)==".mio"){
+				if(file_exists(base))return base;
+				return "";
+			}
+			string main=main_file_of_dir(base);
+			if(!main.empty()){
+				string mp=join_path(base,main);
+				if(file_exists(mp))return mp;
+			}
+			string idx=join_path(base,"index.mio");
+			if(file_exists(idx))return idx;
+			string named=join_path(base,name+".mio");
+			if(file_exists(named))return named;
+			return "";
+		}
+		string d=join_path(join_path(base,"subp"),subp);
+		string main=main_file_of_dir(d);
+		if(!main.empty()){
+			string mp=join_path(d,main);
+			if(file_exists(mp))return mp;
+		}
+		string idx=join_path(d,"index.mio");
+		if(file_exists(idx))return idx;
+		string named=join_path(d,subp+".mio");
+		if(file_exists(named))return named;
+		return "";
+	}
 	void add_import_to_block(AstNode* block,AstNode* node){
 		if(!node)return;
 		if(node->kind==AstNodeKind::BLOCK){
@@ -206,6 +275,32 @@ private:
 			}
 			error("imported file '"+path+"' not found");
 			return nullptr;
+		}else if(cur->kind==TOK_LBRACKET){
+			advance();
+			if(cur->kind!=TOK_IDENT){
+				error_expected("module name after '['");
+				return nullptr;
+			}
+			string name=cur->lexeme;
+			advance();
+			string subp;
+			while(cur->kind==TOK_DOT){
+				advance();
+				if(cur->kind!=TOK_IDENT){
+					error_expected("subpackage name after '.'");
+					return nullptr;
+				}
+				if(!subp.empty())subp+=".";
+				subp+=cur->lexeme;
+				advance();
+			}
+			expect(TOK_RBRACKET);
+			string resolved=resolve_module_file(name,subp);
+			if(resolved.empty()){
+				error("module '"+name+(subp.empty()?"":"."+subp)+"' not found; pass --extern "+name+"=<path>");
+				return nullptr;
+			}
+			return parse_import_file(resolved,name+(subp.empty()?"":"."+subp),line,col);
 		}else{
 			string path=parse_import_path();
 			if(!path.empty()){
@@ -301,7 +396,7 @@ private:
 					advance();
 					auto* mt=mio_type_new_named(MioTypeKind::CLASS,fullName);
 					mt->line=line;mt->col=col;
-					if(match(TOK_DOLLAR)){
+					if(!in_template_param&&match(TOK_DOLLAR)){
 						in_template_param=true;
 						do{
 							if(is_type_token(cur->kind)){
@@ -1218,10 +1313,7 @@ private:
 						if(matched_override&&!method->func_def.is_pure_virtual){
 							class_virtual_methods[name][method->func_def.name]=true;
 						}
-						if(!method->func_def.is_operator&&class_method_names[name].count(method->func_def.name)){
-							error("method '"+method->func_def.name+"' is already defined in class '"+name+"'");
-						}
-						class_method_names[name].insert(method->func_def.name);
+						registerMethodName(name,method);
 						if(method->func_def.name==name){
 							c->class_def.constructors.push_back(method);
 						}else{
@@ -1284,10 +1376,7 @@ private:
 							if(method->func_def.name==name){
 								c->class_def.constructors.push_back(method);
 							}else{
-								if(!method->func_def.is_operator&&class_method_names[name].count(method->func_def.name)){
-									error("method '"+method->func_def.name+"' is already defined in class '"+name+"'");
-								}
-								class_method_names[name].insert(method->func_def.name);
+								registerMethodName(name,method);
 								ast_class_add_method(c,method);
 							}
 						}

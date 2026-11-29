@@ -5,9 +5,7 @@
 #include<vector>
 #include<string>
 #include<cstdint>
-#include<cstdio>
 #include<cstdlib>
-#include<cstring>
 using std::string;
 extern FilenamePool g_filename_pool;
 enum class AstNodeKind{
@@ -383,15 +381,6 @@ public:
 };
 inline AstNode*ast_new(AstNodeKind kind,int line,int col,const string* fn){
 	return new AstNode(kind,line,col,fn);
-}
-inline void ast_free(AstNode*node){
-	delete node;
-}
-inline void ast_program_add(AstNode*program,AstNode*node){
-	program->program.nodes.push_back(node);
-}
-inline void ast_block_add(AstNode*block,AstNode*stmt){
-	block->block.stmts.push_back(stmt);
 }
 inline AstNode*ast_new_var_decl(const string& name,MioType*type,AstNode*init,bool is_static,bool is_extern,int line,int col,const string* fn){
 	auto*n=new AstNode(AstNodeKind::VAR_DECL,line,col,fn);

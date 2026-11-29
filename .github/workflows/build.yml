@@ -61,25 +61,25 @@ jobs:
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
           . /etc/os-release
-          sudo add-apt-repository -y "deb http://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-21 main"
+          sudo add-apt-repository -y "deb http://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-22 main"
           sudo apt-get update
-          sudo apt-get install -y llvm-21 llvm-21-dev clang-21 lld-21 \
-            liblld-21-dev libpolly-21-dev libzstd-dev
-          if [ ! -f /usr/lib/llvm-21/include/lld/Common/Driver.h ]; then
-            sudo apt-get install -y lld-21-dev 2>/dev/null || true
+          sudo apt-get install -y llvm-22 llvm-22-dev clang-22 lld-22 \
+            liblld-22-dev libpolly-22-dev libzstd-dev libcurl4-openssl-dev
+          if [ ! -f /usr/lib/llvm-22/include/lld/Common/Driver.h ]; then
+            sudo apt-get install -y lld-22-dev 2>/dev/null || true
           fi
-          if [ ! -f /usr/lib/llvm-21/include/lld/Common/Driver.h ]; then
+          if [ ! -f /usr/lib/llvm-22/include/lld/Common/Driver.h ]; then
             echo "Downloading LLD headers..."
-            sudo mkdir -p /usr/lib/llvm-21/include/lld/Common
-            sudo curl -sL -o /usr/lib/llvm-21/include/lld/Common/Driver.h \
-              https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-21.1.0/lld/include/lld/Common/Driver.h
-            sudo curl -sL -o /usr/lib/llvm-21/include/lld/Common/Version.inc \
-              https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-21.1.0/lld/include/lld/Common/Version.inc
+            sudo mkdir -p /usr/lib/llvm-22/include/lld/Common
+            sudo curl -sL -o /usr/lib/llvm-22/include/lld/Common/Driver.h \
+              https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/lld/include/lld/Common/Driver.h
+            sudo curl -sL -o /usr/lib/llvm-22/include/lld/Common/Version.inc \
+              https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/lld/include/lld/Common/Version.inc
           fi
 
       - name: Set LLVM_DIR (Linux)
         if: runner.os == 'Linux'
-        run: echo "LLVM_DIR=/usr/lib/llvm-21" >> $GITHUB_ENV
+        run: echo "LLVM_DIR=/usr/lib/llvm-22" >> $GITHUB_ENV
 
       # ============================================================
       # macOS: install LLVM + LLD via Homebrew
@@ -176,6 +176,15 @@ jobs:
           chmod +x ../bin/mioc
           ../bin/mioc --version
 
+      - name: Build carico (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cd carico
+          bash build.sh
+          chmod +x ../bin/carico
+          ../bin/carico --version
+
       - name: Setup MSVC (ARM64)
         if: runner.os == 'Windows' && matrix.llvm_arch == 'aarch64'
         shell: pwsh
@@ -211,6 +220,26 @@ jobs:
           .\build.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ..\bin\mioc.exe --version
+
+      - name: Setup MSYS2 for carico (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ucrt64
+          location: C:\msys64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-curl
+
+      - name: Build carico (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cd carico
+          .\build.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ..\bin\carico.exe --version
 
       # ============================================================
       # Upload

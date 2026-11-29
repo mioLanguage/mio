@@ -258,62 +258,11 @@ private:
 		t->char_val=c;
 		return t;
 	}
-	void skip_cond_block(){
-		int depth=0;
-		while(true){
-			Token* t=raw_token();
-			if(t->kind==TOK_EOF){
-				tok_free(t);
-				return;
-			}
-			if((int)t->kind==IK_AT_IF){
-				depth++;
-				tok_free(t);
-				continue;
-			}
-			if(depth==0&&((int)t->kind==IK_AT_ELIF||(int)t->kind==IK_AT_ELSE||(int)t->kind==IK_AT_END)){
-				line=t->line;col=t->col;
-				tok_free(t);
-				return;
-			}
-			if((int)t->kind==IK_AT_END){
-				depth--;
-				tok_free(t);
-				continue;
-			}
-			tok_free(t);
-		}
-	}
-	void skip_cond_to_end(){
-		int depth=0;
-		while(true){
-			Token* t=raw_token();
-			if(t->kind==TOK_EOF){
-				tok_free(t);
-				return;
-			}
-			if((int)t->kind==IK_AT_IF){
-				depth++;
-				tok_free(t);
-				continue;
-			}
-			if(depth==0&&(int)t->kind==IK_AT_END){
-				tok_free(t);
-				return;
-			}
-			if((int)t->kind==IK_AT_END){
-				depth--;
-			}
-			tok_free(t);
-		}
-	}
 	Token* preprocess_token(){
 		while(true){
 			Token* t=raw_token();
 			switch((int)t->kind){
 			case IK_AT_IF:{
-				int at_line=t->line;
-				int at_col=t->col;
 				tok_free(t);
 				auto tokens=tokenize_pp_expr();
 				int idx=0;

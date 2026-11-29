@@ -237,38 +237,6 @@ inline string ast_value_str(AstNode* e){
 		default: return "?";
 	}
 }
-inline string build_instance_name(const string& base,const std::vector<MioType*>& types,
-		const std::vector<AstNode*>& values,const std::vector<char>& order){
-	string out=base+"$";
-	size_t ti=0,vi=0;
-	bool first=true;
-	auto append=[&](const string& s){
-		if(!first)out+=",";
-		out+=s;
-		first=false;
-	};
-	if(order.empty()){
-		for(auto* t:types)append(t?mio_type_str(t):"");
-		for(auto* v:values)append(ast_value_str(v));
-	}else{
-		for(char c:order){
-			if(c=='T'){
-				if(ti<types.size())append(types[ti]?mio_type_str(types[ti]):"");
-				ti++;
-			}else{
-				if(vi<values.size())append(ast_value_str(values[vi]));
-				vi++;
-			}
-		}
-	}
-	out+="$";
-	return out;
-}
-inline string build_instance_name(const string& base,const MioType* mt){
-	if(!mt)return base+"$$";
-	return build_instance_name(base,mt->param_types,mt->value_args,mt->arg_order);
-}
-
 class SemanticAnalyzer{
 public:
 	SemanticAnalyzer(){}
@@ -419,7 +387,6 @@ public:
 			}
 				for(auto* c:node->class_def.constructors){
 				string ctorName=name+"::"+node->class_def.name;
-				int paramCount=(int)c->func_def.params.size();
 				string sig;
 				for(size_t pi=0;pi<c->func_def.params.size();pi++){
 					if(pi>0)sig+=",";
@@ -619,7 +586,6 @@ private:
 	}
 	void analyzeDecl(AstNode* node){
 		if(!node) return;
-		static int declCount=0;
 		switch(node->kind){
 			case AstNodeKind::IMPORT:{
 				break;
@@ -1706,72 +1672,7 @@ private:
 						}
 						AstNode* inst=instantiateClassTemplate(resolvedClass,typeArgs,valueArgs,instName,node);
 						if(inst){
-							instantiatedClasses[instName]=inst;
-							classTypes.insert(instName);
-							for(auto& f:inst->class_def.fields){
-								classFields[instName].insert(f.name);
-								classFieldTypes[instName][f.name]=mio_type_clone(f.type);
-							}
-							if(!inst->class_def.base_name.empty()){
-								string baseName=resolveClassName(inst->class_def.base_name);
-								classBaseMap[instName]=baseName;
-								auto bit=classFields.find(baseName);
-								if(bit!=classFields.end()){
-									for(auto& fn:bit->second)
-										classFields[instName].insert(fn);
-								}
-								auto bft=classFieldTypes.find(baseName);
-								if(bft!=classFieldTypes.end()){
-									for(auto& [fn,ft]:bft->second)
-										classFieldTypes[instName][fn]=mio_type_clone(ft);
-								}
-							}
-							for(auto* m:inst->class_def.methods){
-								string mname=m->func_def.name;
-								classMethodSet[instName].insert(mname);
-								string fullMethodName=instName+"::"+mname;
-								funcDecls.insert(fullMethodName);
-								funcDefMap[fullMethodName]=m;
-								if(m->func_def.is_operator){
-									string mangledFullName=fullMethodName+"(";
-									for(size_t i=0;i<m->func_def.params.size();i++){
-										if(i>0)mangledFullName+=",";
-										string paramTypeStr=mio_type_str(m->func_def.params[i].type);
-										string resolvedParam=resolveClassName(paramTypeStr);
-										if(resolvedParam==resolvedClass)
-											mangledFullName+=resolveClassName(instName);
-										else
-											mangledFullName+=resolvedParam;
-									}
-									mangledFullName+=")";
-									funcDecls.insert(mangledFullName);
-									funcDefMap[mangledFullName]=m;
-								}
-							}
-							for(auto* c:inst->class_def.constructors){
-								string ctorName=instName+"::"+c->func_def.name;
-								funcDecls.insert(ctorName);
-								funcDefMap[ctorName]=c;
-								classConstructorSigs[instName].push_back({ctorName,""});
-							}
-							if(inst->class_def.destructor){
-								string dtorName=instName+"::"+inst->class_def.destructor->func_def.name;
-								funcDecls.insert(dtorName);
-								funcDefMap[dtorName]=inst->class_def.destructor;
-							}
-							registerInstantiatedNestedClasses(inst,instName);
-							for(auto* m:inst->class_def.methods){
-								currentProgram->program.nodes.push_back(m);
-								analyzeFuncDef(m);
-							}
-							for(auto* c:inst->class_def.constructors){
-								currentProgram->program.nodes.push_back(c);
-								analyzeFuncDef(c);
-							}
-							if(inst->class_def.destructor){
-								currentProgram->program.nodes.push_back(inst->class_def.destructor);
-								analyzeFuncDef(inst->class_def.destructor);
-							}
+							registerInstantiatedClassMembers(inst,instName,resolvedClass,false);
 						}
 					}
 					node->call.callee->ident.name=instName;
@@ -2375,7 +2276,15 @@ private:
 			return;
 		}
 		if(mt->kind==MioTypeKind::POINTER){
-			checkType(mt->base_type,ctx);
+			if(mt->base_type&&mt->base_type->kind==MioTypeKind::CLASS&&!mt->base_type->name.empty()&&mt->base_type->param_types.empty()){
+				string resolved=resolveClassName(mt->base_type->name);
+				mt->base_type->name=resolved;
+				if(!typeAliases.count(resolved)&&!enumNames.count(resolved)&&!unionNames.count(resolved)&&!classTypes.count(resolved)&&!classTemplateMap.count(resolved)){
+					error(ctx,"unknown type '"+resolved+"'");
+				}
+			}else{
+				checkType(mt->base_type,ctx);
+			}
 			return;
 		}
 		if(mt->kind==MioTypeKind::CLASS&&!mt->name.empty()){
@@ -2477,82 +2386,7 @@ private:
 				instantiatedClassNames.insert(instName);
 				AstNode* inst=instantiateClassTemplate(fullName,mt->param_types,mt->value_args,instName,ctx);
 				if(inst){
-					instantiatedClasses[instName]=inst;
-					classTypes.insert(instName);
-					for(auto& f:inst->class_def.fields){
-						classFields[instName].insert(f.name);
-						classFieldTypes[instName][f.name]=mio_type_clone(f.type);
-					}
-					if(!inst->class_def.base_name.empty()){
-						string baseName=resolveClassName(inst->class_def.base_name);
-						classBaseMap[instName]=baseName;
-						auto bit=classFields.find(baseName);
-						if(bit!=classFields.end()){
-							for(auto& fn:bit->second)
-								classFields[instName].insert(fn);
-						}
-						auto bft=classFieldTypes.find(baseName);
-						if(bft!=classFieldTypes.end()){
-							for(auto& [fn,ft]:bft->second)
-								classFieldTypes[instName][fn]=mio_type_clone(ft);
-						}
-					}
-					for(auto* m:inst->class_def.methods){
-						string mname=m->func_def.name;
-						classMethodSet[instName].insert(mname);
-						string fullMethodName=instName+"::"+mname;
-						funcDecls.insert(fullMethodName);
-						funcDefMap[fullMethodName]=m;
-						if(m->func_def.is_operator){
-							string mangledFullName=fullMethodName+"(";
-							for(size_t i=0;i<m->func_def.params.size();i++){
-								if(i>0)mangledFullName+=",";
-								string paramTypeStr=mio_type_str(m->func_def.params[i].type);
-								string resolvedParam=resolveClassName(paramTypeStr);
-								if(resolvedParam==fullName)
-									mangledFullName+=resolveClassName(instName);
-								else
-									mangledFullName+=resolvedParam;
-							}
-							mangledFullName+=")";
-							funcDecls.insert(mangledFullName);
-							funcDefMap[mangledFullName]=m;
-						}
-					}
-					for(auto* c:inst->class_def.constructors){
-						string ctorName=instName+"::"+c->func_def.name;
-						string sig;
-						for(size_t pi=0;pi<c->func_def.params.size();pi++){
-							if(pi>0)sig+=",";
-							sig+=mio_type_str(c->func_def.params[pi].type);
-						}
-						classConstructorSigs[instName].push_back({ctorName,sig});
-						funcDecls.insert(ctorName);
-						funcDefMap[ctorName]=c;
-						if(!sig.empty()){
-							string mangledCtor=ctorName+"("+sig+")";
-							funcDecls.insert(mangledCtor);
-							funcDefMap[mangledCtor]=c;
-						}
-					}
-					if(inst->class_def.destructor){
-						string dtorName=instName+"::"+inst->class_def.destructor->func_def.name;
-						funcDecls.insert(dtorName);
-						funcDefMap[dtorName]=inst->class_def.destructor;
-					}
-					registerInstantiatedNestedClasses(inst,instName);
-					for(auto* m:inst->class_def.methods){
-						currentProgram->program.nodes.push_back(m);
-						analyzeFuncDef(m);
-					}
-					for(auto* c:inst->class_def.constructors){
-						currentProgram->program.nodes.push_back(c);
-						analyzeFuncDef(c);
-					}
-					if(inst->class_def.destructor){
-						currentProgram->program.nodes.push_back(inst->class_def.destructor);
-						analyzeFuncDef(inst->class_def.destructor);
-					}
+					registerInstantiatedClassMembers(inst,instName,fullName,true);
 				}
 			}
 			mt->name=instName;
@@ -2565,7 +2399,7 @@ private:
 			checkType(p,ctx);
 		}
 	}
-	void registerInstantiatedNestedClasses(AstNode* inst,const string& instName){
+	void registerInstantiatedNestedClasses(AstNode* inst){
 		for(auto* nc:inst->class_def.nested_classes){
 			if(nc->kind==AstNodeKind::TYPE_ALIAS){
 				typeAliases[nc->type_alias.name]=mio_type_clone(nc->type_alias.aliased_type);
@@ -2634,7 +2468,87 @@ private:
 				currentProgram->program.nodes.push_back(nc->class_def.destructor);
 				analyzeFuncDef(nc->class_def.destructor);
 			}
-			registerInstantiatedNestedClasses(nc,ncName);
+			registerInstantiatedNestedClasses(nc);
+		}
+	}
+	void registerInstantiatedClassMembers(AstNode* inst,const string& instName,const string& origName,bool buildCtorSig){
+		instantiatedClasses[instName]=inst;
+		classTypes.insert(instName);
+		for(auto& f:inst->class_def.fields){
+			classFields[instName].insert(f.name);
+			classFieldTypes[instName][f.name]=mio_type_clone(f.type);
+		}
+		if(!inst->class_def.base_name.empty()){
+			string baseName=resolveClassName(inst->class_def.base_name);
+			classBaseMap[instName]=baseName;
+			auto bit=classFields.find(baseName);
+			if(bit!=classFields.end()){
+				for(auto& fn:bit->second)
+					classFields[instName].insert(fn);
+			}
+			auto bft=classFieldTypes.find(baseName);
+			if(bft!=classFieldTypes.end()){
+				for(auto& [fn,ft]:bft->second)
+					classFieldTypes[instName][fn]=mio_type_clone(ft);
+			}
+		}
+		for(auto* m:inst->class_def.methods){
+			string mname=m->func_def.name;
+			classMethodSet[instName].insert(mname);
+			string fullMethodName=instName+"::"+mname;
+			funcDecls.insert(fullMethodName);
+			funcDefMap[fullMethodName]=m;
+			if(m->func_def.is_operator){
+				string mangledFullName=fullMethodName+"(";
+				for(size_t i=0;i<m->func_def.params.size();i++){
+					if(i>0)mangledFullName+=",";
+					string paramTypeStr=mio_type_str(m->func_def.params[i].type);
+					string resolvedParam=resolveClassName(paramTypeStr);
+					if(resolvedParam==origName)
+						mangledFullName+=resolveClassName(instName);
+					else
+						mangledFullName+=resolvedParam;
+				}
+				mangledFullName+=")";
+				funcDecls.insert(mangledFullName);
+				funcDefMap[mangledFullName]=m;
+			}
+		}
+		for(auto* c:inst->class_def.constructors){
+			string ctorName=instName+"::"+c->func_def.name;
+			string sig;
+			if(buildCtorSig){
+				for(size_t pi=0;pi<c->func_def.params.size();pi++){
+					if(pi>0)sig+=",";
+					sig+=mio_type_str(c->func_def.params[pi].type);
+				}
+			}
+			classConstructorSigs[instName].push_back({ctorName,sig});
+			funcDecls.insert(ctorName);
+			funcDefMap[ctorName]=c;
+			if(!sig.empty()){
+				string mangledCtor=ctorName+"("+sig+")";
+				funcDecls.insert(mangledCtor);
+				funcDefMap[mangledCtor]=c;
+			}
+		}
+		if(inst->class_def.destructor){
+			string dtorName=instName+"::"+inst->class_def.destructor->func_def.name;
+			funcDecls.insert(dtorName);
+			funcDefMap[dtorName]=inst->class_def.destructor;
+		}
+		registerInstantiatedNestedClasses(inst);
+		for(auto* m:inst->class_def.methods){
+			currentProgram->program.nodes.push_back(m);
+			analyzeFuncDef(m);
+		}
+		for(auto* c:inst->class_def.constructors){
+			currentProgram->program.nodes.push_back(c);
+			analyzeFuncDef(c);
+		}
+		if(inst->class_def.destructor){
+			currentProgram->program.nodes.push_back(inst->class_def.destructor);
+			analyzeFuncDef(inst->class_def.destructor);
 		}
 	}
 	string resolveClassName(const string& name){

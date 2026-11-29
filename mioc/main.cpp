@@ -17,13 +17,14 @@ using std::string;
 #endif
 #include"compiler.hpp"
 static void help(const char* prog){
-	fprintf(stderr,"Usage: %s <input...> [-o <output>] [-I <include_path>] [-D <macro>[=<value>]] [-S] [-c] [-O<0|1|2|3>] [--release]\n",prog);
+	fprintf(stderr,"Usage: %s <input...> [-o <output>] [-I <include_path>] [-D <macro>[=<value>]] [--extern <name>=<path>] [-S] [-c] [-O<0|1|2|3>] [--release]\n",prog);
 	fprintf(stderr,"  Mio compiler - compiles Mio source to native code\n");
 	fprintf(stderr,"  Input files can be: .mio (source),.ll (LLVM IR),.s (assembly),.o (object)\n");
 	fprintf(stderr,"  -o <file>   specify output file (.ll/.s/.o/.exe or no extension)\n");
 	fprintf(stderr,"  -S          emit assembly (.s) instead of executable\n");
 	fprintf(stderr,"  -c          compile only,emit object file (.o) instead of executable\n");
 	fprintf(stderr,"  -I <path>   add include path for .mio file resolution\n");
+	fprintf(stderr,"  --extern <name>=<path>  map package name to its unpacked directory (for import [name] / [name.subp])\n");
 	fprintf(stderr,"  -D <macro>  define a macro (e.g. -D DEBUG or -D VERSION=2)\n");
 	fprintf(stderr,"  -O0         no optimization\n");
 	fprintf(stderr,"  -O1         basic optimization\n");
@@ -42,9 +43,6 @@ static string getFileExtension(const string& path){
 	return (dot!=string::npos)?path.substr(dot):"";
 }
 static bool isMioFile(const string& path){return getFileExtension(path)==".mio";}
-static bool isLLVMFile(const string& path){return getFileExtension(path)==".ll";}
-static bool isAssemblyFile(const string& path){return getFileExtension(path)==".s";}
-static bool isObjectFile(const string& path){return getFileExtension(path)==".o";}
 static bool isLibFile(const string& path){
 #ifdef _WIN32
 	return getFileExtension(path)==".lib";
@@ -52,11 +50,14 @@ static bool isLibFile(const string& path){
 	return getFileExtension(path)==".a";
 #endif
 }
+static bool isLinkableFile(const string& path){
+	return Compiler::isObjectFile(path)||Compiler::isLLVMFile(path)||Compiler::isAssemblyFile(path)||isLibFile(path);
+}
 int main(int argc,char* argv[]){
 	try{
 		if(argc<2){help(argv[0]);exit(0);}
 		if(argc==2&&(strcmp(argv[1],"-v")==0||strcmp(argv[1],"--version")==0))
-			printf("mio version 3.7\nCopyright (c) 2026 mioLanguage\nMIT License\n"),
+			printf("mio version 3.8.1\nCopyright (c) 2026 mioLanguage\nMIT License\n"),
 			help(argv[0]),
 			exit(0);
 		else if(argc==2&&(strcmp(argv[1],"-h")==0||strcmp(argv[1],"--help")==0))
@@ -67,9 +68,22 @@ int main(int argc,char* argv[]){
 		bool emit_asm=false,compile_only=false,static_link=false,release=false;
 		int opt_level=0;
 		std::unordered_map<string,int> macros;
+		std::unordered_map<string,string> extern_modules;
 		for(int i=1;i<argc;i++){
 			if(strcmp(argv[i],"-o")==0&&i+1<argc)output_file=argv[++i];
 			else if(strcmp(argv[i],"-I")==0&&i+1<argc)include_paths.push_back(argv[++i]);
+			else if(strcmp(argv[i],"--extern")==0&&i+1<argc){
+				string arg=argv[++i];
+				size_t eq=arg.find('=');
+				if(eq==string::npos){fprintf(stderr,"error: --extern requires name=path\n");exit(1);}
+				extern_modules[arg.substr(0,eq)]=arg.substr(eq+1);
+			}
+			else if(strncmp(argv[i],"--extern=",9)==0){
+				string arg=argv[i]+9;
+				size_t eq=arg.find('=');
+				if(eq==string::npos){fprintf(stderr,"error: --extern requires name=path\n");exit(1);}
+				extern_modules[arg.substr(0,eq)]=arg.substr(eq+1);
+			}
 			else if(strcmp(argv[i],"-D")==0&&i+1<argc){
 				string define=argv[++i];
 				size_t eq=define.find('=');
@@ -98,7 +112,7 @@ int main(int argc,char* argv[]){
 		link_libs.push_back("windows/ucrt.lib");
 #endif
 		macros["__MIO__"]=1;
-		macros["__MIO_VERSION__"]=307;
+		macros["__MIO_VERSION__"]=30801;
 #ifdef _WIN32
 		macros["_WIN32"]=1;
 		macros["_WIN64"]=(sizeof(void*)>=8)?1:0;
@@ -183,9 +197,9 @@ int main(int argc,char* argv[]){
 				}else{
 					output=input_file.substr(0,input_file.size()-ext.size())+".exe";
 				}
-				bool ok=cg.compiling(input_file,output,include_paths,macros,resolved_libs,bundled_lib_path,emit_asm,compile_only,static_link,release,opt_level);
+				bool ok=cg.compiling(input_file,output,include_paths,macros,resolved_libs,bundled_lib_path,emit_asm,compile_only,static_link,release,opt_level,extern_modules);
 				if(!ok)exit(1);
-			}else if(isObjectFile(input_file)||isLLVMFile(input_file)||isAssemblyFile(input_file)||isLibFile(input_file)){
+			}else if(isLinkableFile(input_file)){
 				string exe_path=output_file.empty()?(input_file.substr(0,input_file.size()-ext.size())+".exe"):output_file;
 				Compiler cg;
 				std::vector<string> files={input_file};
@@ -202,10 +216,10 @@ int main(int argc,char* argv[]){
 				if(isMioFile(input_file)){
 					Compiler cg;
 					string obj_path=input_file.substr(0,input_file.size()-ext.size())+".o";
-					bool ok=cg.compiling(input_file,obj_path,include_paths,macros,resolved_libs,bundled_lib_path,false,true,static_link,release,opt_level);
+					bool ok=cg.compiling(input_file,obj_path,include_paths,macros,resolved_libs,bundled_lib_path,false,true,static_link,release,opt_level,extern_modules);
 					if(!ok)exit(1);
 					link_files.push_back(obj_path);
-				}else if(isObjectFile(input_file)||isLLVMFile(input_file)||isAssemblyFile(input_file)||isLibFile(input_file)){
+				}else if(isLinkableFile(input_file)){
 					link_files.push_back(input_file);
 				}else{
 					fprintf(stderr,"error: unknown file type '%s'\n",input_file.c_str());
