@@ -4,15 +4,11 @@
 @if _WIN32
 
 extern *char __acrt_iob_func(index: u32);
-
-const SEEK_SET: i32=0;
-const SEEK_CUR: i32=1;
-const SEEK_END: i32=2;
 const EOF: i32=-1;
 const NULL: *void=0;
-const stdin:*char=__acrt_iob_func(SEEK_SET);
-const stdout:*char=__acrt_iob_func(SEEK_CUR);
-const stderr:*char=__acrt_iob_func(SEEK_END);
+const stdin:*char=__acrt_iob_func(0);
+const stdout:*char=__acrt_iob_func(1);
+const stderr:*char=__acrt_iob_func(2);
 @else
 
 extern var stdin: *char;
