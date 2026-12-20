@@ -5,6 +5,8 @@
 #include"config.hpp"
 #include"lock.hpp"
 #include"install.hpp"
+#include"build.hpp"
+#include"binaries.hpp"
 #include<curl/curl.h>
 
 using namespace carico;
@@ -13,14 +15,14 @@ static void print_help(const char* prog){
 	printf("carico - package manager for Mio\n");
 	printf("usage: %s <command> [args]\n\n",prog);
 	printf("commands:\n");
-	printf("  add <name>[@version]   add a dependency and install it\n");
-	printf("  install [name[@ver]] [--enable sub]... [--enableall]\n");
-	printf("                         install deps from carico.toml, or a package\n");
+	printf("  add <name>[@version] [--force]  add a dependency and install it\n");
+	printf("  install [name[@ver]] [--enable sub]... [--enableall] [--force]\n");
+	printf("                         install a package standalone, or project deps\n");
 	printf("  fetch                  alias of install\n");
 	printf("  remove <name>          remove a dependency from carico.toml\n");
 	printf("  rm                     alias of remove\n");
-	printf("  build [mioc args]      install deps and build via mioc\n");
-	printf("  run [mioc args]        install deps, build and run via mioc\n");
+	printf("  build [--force] [mioc args] resolve lock, install deps and build (requires carico.toml)\n");
+	printf("  run [--force] [mioc args]   resolve lock, install deps, build and run (requires carico.toml)\n");
 	printf("  mirror [url]           show or set registry mirror\n");
 	printf("  -V, --version          show version\n");
 }
@@ -41,11 +43,37 @@ int main(int argc,char** argv){
 	if(cmd=="add"){
 		if(argc<3){printf("error: 'add' requires a package name\n");rc=1;}
 		else{
-			string name,version;
-			parse_name_version(argv[2],name,version);
 			InstallOptions opt;
+			string package_arg;
+			bool arg_err=false;
+			for(int i=2;i<argc;i++){
+				string arg=argv[i];
+				if(arg=="--force")opt.force=true;
+				else if(!arg.empty()&&arg[0]=='-')arg_err=true;
+				else if(package_arg.empty())package_arg=arg;
+				else arg_err=true;
+			}
 			string err;
-			if(!add_package(name,version,opt,err)){printf("error: %s\n",err.c_str());rc=1;}
+			if(arg_err||package_arg.empty()){
+				printf("error: invalid arguments for 'add'\n");rc=1;
+			}else{
+				string name,version;
+				parse_name_version(package_arg,name,version);
+				vector<ResolvedPkg> pkgs;
+				string normalized_name=to_lower(trim(name));
+				if(!resolve_package_request(normalized_name,version,opt,pkgs,err)){
+					printf("error: %s\n",err.c_str());rc=1;
+				}else{
+					string resolved_version;
+					for(const auto& pkg:pkgs)if(pkg.name==normalized_name)resolved_version=pkg.version;
+					if(resolved_version.empty()){
+						printf("error: failed to resolve '%s'\n",normalized_name.c_str());rc=1;
+					}else if(!install_resolved(pkgs,opt,argv[0],err)||
+						!add_dependency_to_config("carico.toml",normalized_name,resolved_version,err)){
+						printf("error: %s\n",err.c_str());rc=1;
+					}else printf("added %s %s\n",normalized_name.c_str(),resolved_version.c_str());
+				}
+			}
 		}
 	}else if(cmd=="install"||cmd=="fetch"){
 		InstallOptions opt;
@@ -54,6 +82,7 @@ int main(int argc,char** argv){
 		for(int i=2;i<argc;i++){
 			string a=argv[i];
 			if(a=="--enableall")opt.enable_all=true;
+			else if(a=="--force")opt.force=true;
 			else if(a=="--enable"){if(i+1<argc)opt.enable.push_back(argv[++i]);else arg_err=true;}
 			else if(!a.empty()&&a[0]=='-'){printf("error: unknown option '%s'\n",a.c_str());arg_err=true;}
 			else if(!has_name){has_name=true;parse_name_version(a,name,version);}
@@ -63,9 +92,18 @@ int main(int argc,char** argv){
 		else{
 			string err;
 			if(has_name){
-				if(!add_package(name,version,opt,err)){printf("error: %s\n",err.c_str());rc=1;}
+				vector<ResolvedPkg> pkgs;
+				if(!resolve_package_request(name,version,opt,pkgs,err)||!install_resolved(pkgs,opt,argv[0],err)){
+					printf("error: %s\n",err.c_str());rc=1;
+				}
 			}else{
-				if(!install_all(opt,err)){printf("error: %s\n",err.c_str());rc=1;}
+				ProjectConfig cfg;
+				vector<ResolvedPkg> pkgs;
+				if(!read_config("carico.toml",cfg,err)||
+					!resolve_config_dependencies(cfg,opt,pkgs,err)||
+					!install_resolved(pkgs,opt,argv[0],err)){
+					printf("error: %s\n",err.c_str());rc=1;
+				}else if(cfg.deps.empty())printf("no dependencies to install\n");
 			}
 		}
 	}else if(cmd=="remove"||cmd=="rm"){
@@ -76,13 +114,27 @@ int main(int argc,char** argv){
 		}
 	}else if(cmd=="build"||cmd=="run"){
 		vector<string> mioc_args;
-		for(int i=2;i<argc;i++)mioc_args.push_back(argv[i]);
+		InstallOptions opt;
+		for(int i=2;i<argc;i++){
+			string arg=argv[i];
+			if(arg=="--force")opt.force=true;
+			else mioc_args.push_back(arg);
+		}
 		if(mioc_args.empty()){printf("error: '%s' requires input files\n",cmd.c_str());rc=1;}
 		else{
-			InstallOptions opt;
 			string err;
-			if(!install_all(opt,err)){printf("error: %s\n",err.c_str());rc=1;}
-			else{
+			vector<ResolvedPkg> pkgs;
+			ProjectConfig cfg;
+			if(!file_exists("carico.toml")){
+				printf("error: carico.toml not found; build and run require a project\n");
+				rc=1;
+			}else if(!read_config("carico.toml",cfg,err)){
+				printf("error: %s\n",err.c_str());
+				rc=1;
+			}else if(!resolve_project(cfg,opt,pkgs,err)||!install_resolved(pkgs,opt,argv[0],err)){
+				printf("error: %s\n",err.c_str());
+				rc=1;
+			}else{
 				int sub=carico_build_or_run(cmd,mioc_args,argv[0],err);
 				if(sub!=0){if(!err.empty())printf("error: %s\n",err.c_str());rc=sub;}
 			}

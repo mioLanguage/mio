@@ -8,10 +8,15 @@ struct Dependency{
 	string name;
 	string version;
 };
+struct BinaryTarget{
+	string name;
+	string path;
+};
 struct ProjectConfig{
 	string name;
 	string version;
 	vector<Dependency> deps;
+	vector<BinaryTarget> bins;
 };
 // 读取并解析 toml 文件，失败返回 false 并设置 err。
 static bool parse_toml_file(const string& path,toml::table& root,string& err){
@@ -43,6 +48,20 @@ static bool read_config(const string& path,ProjectConfig& cfg,string& err){
 					d.version=vv->value<string>().value_or("");
 			}
 			if(!d.name.empty())cfg.deps.push_back(d);
+		}
+	}
+	if(auto bins=root["bin"].as_array()){
+		for(auto& value:*bins){
+			auto bin=value.as_table();
+			if(!bin)continue;
+			BinaryTarget target;
+			if(auto v=bin->get("name");v&&v->is_string())target.name=v->value<string>().value_or("");
+			if(auto v=bin->get("path");v&&v->is_string())target.path=v->value<string>().value_or("");
+			if(target.name.empty()||target.path.empty()){
+				err="each [[bin]] in "+path+" must define non-empty name and path";
+				return false;
+			}
+			cfg.bins.push_back(std::move(target));
 		}
 	}
 	return true;

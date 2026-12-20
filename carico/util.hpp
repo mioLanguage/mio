@@ -72,6 +72,9 @@ static inline string carico_cache_dir(){
 static inline string carico_pkgs_dir(){
 	return join_path(carico_cache_dir(),"packages");
 }
+static inline string carico_bin_dir(){
+	return join_path(carico_cache_dir(),"bin");
+}
 static inline string carico_temp_dir(){
 	return fs::temp_directory_path().string();
 }
