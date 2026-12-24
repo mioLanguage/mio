@@ -24,6 +24,9 @@
 #include"llvm/TargetParser/Host.h"
 #include"llvm/TargetParser/Triple.h"
 #include"llvm/Support/raw_ostream.h"
+#include"llvm/Support/Program.h"
+#include"llvm/Support/SHA256.h"
+#include"llvm/Config/llvm-config.h"
 #include"llvm/Passes/PassBuilder.h"
 #include"llvm/Analysis/CGSCCPassManager.h"
 #include"llvm/Analysis/LoopAnalysisManager.h"
@@ -41,7 +44,10 @@ LLD_HAS_DRIVER(macho);
 #include<cstdlib>
 #include<unordered_map>
 #include<unordered_set>
+#include<algorithm>
 #include<fstream>
+#include<sstream>
+#include<iterator>
 #include<sys/stat.h>
 #ifdef _WIN32
 #undef VOID
@@ -61,6 +67,8 @@ class Compiler{
 	std::unordered_map<string,string> namespaceMembers;
 	std::vector<llvm::BasicBlock*>breakStack;
 	std::vector<llvm::BasicBlock*>continueStack;
+	std::vector<size_t>breakCleanupStack;
+	std::vector<size_t>continueCleanupStack;
 	std::unordered_map<string,llvm::BasicBlock*>labelMap;
 	std::unordered_map<string,llvm::AllocaInst*>locals;
 	std::unordered_map<string,MioType*>localMioTypes;
@@ -376,13 +384,35 @@ class Compiler{
 		llvm::IRBuilder<> tmp(&fn->getEntryBlock(),fn->getEntryBlock().begin());
 		return tmp.CreateAlloca(ty,nullptr,name);
 	}
-	llvm::Value* genCastValue(llvm::Value* val,llvm::Type* targetTy){
+	bool isUnsignedMioType(const MioType* type)const{
+		while(type&&(type->kind==MioTypeKind::REFERENCE||type->kind==MioTypeKind::RVALUE_REFERENCE))
+			type=type->base_type;
+		if(!type)return false;
+		switch(type->kind){
+			case MioTypeKind::U8:
+			case MioTypeKind::U16:
+			case MioTypeKind::U32:
+			case MioTypeKind::U64:
+			case MioTypeKind::U128:
+			case MioTypeKind::USIZE:
+			case MioTypeKind::BOOL:
+				return true;
+			default:
+				return false;
+		}
+	}
+	bool isUnsignedExpr(const AstNode* expr)const{
+		return expr&&isUnsignedMioType(expr->type);
+	}
+	llvm::Value* genCastValue(llvm::Value* val,llvm::Type* targetTy,AstNode* sourceExpr=nullptr){
 		if(!val||!targetTy)return val;
 		llvm::Type* srcTy=val->getType();
 		if(srcTy==targetTy)return val;
 		if(targetTy->isIntegerTy()&&srcTy->isIntegerTy()){
-			if(targetTy->getIntegerBitWidth()>srcTy->getIntegerBitWidth())
+			if(targetTy->getIntegerBitWidth()>srcTy->getIntegerBitWidth()){
+				if(isUnsignedExpr(sourceExpr))return b.CreateZExt(val,targetTy);
 				return b.CreateSExt(val,targetTy);
+			}
 			return b.CreateTrunc(val,targetTy);
 		}
 		if(targetTy->isFloatingPointTy()&&srcTy->isIntegerTy()){
@@ -841,7 +871,7 @@ class Compiler{
 		llvm::Value* val=genExpr(initExpr);
 		if(val){
 			if(val->getType()!=ty){
-				val=genCastValue(val,ty);
+				val=genCastValue(val,ty,initExpr);
 			}
 			b.CreateStore(val,gv);
 		}
@@ -1480,7 +1510,7 @@ class Compiler{
 							llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx),idx)
 						});
 						llvm::Type* fieldTy=st->getElementType(idx);
-						if(val->getType()!=fieldTy)val=genCastValue(val,fieldTy);
+						if(val->getType()!=fieldTy)val=genCastValue(val,fieldTy,init.expr);
 						b.CreateStore(val,gep);
 					}
 				}
@@ -1491,8 +1521,10 @@ class Compiler{
 		size_t savedSize=cleanupStack.size();
 		if(block->kind==AstNodeKind::BLOCK){
 			for(auto* stmt:block->block.stmts)genStmt(stmt);
-			if(curBB&&!curBB->getTerminator()&&block->block.is_scope){
-				genScopeExit(savedSize);
+			if(block->block.is_scope){
+				if(curBB&&!curBB->getTerminator())
+					emitScopeCleanup(savedSize);
+				cleanupStack.resize(savedSize);
 			}
 		}else{
 			genStmt(block);
@@ -1510,8 +1542,8 @@ class Compiler{
 		}
 		return nullptr;
 	}
-	void genCleanupAll(){
-		for(int i=(int)cleanupStack.size()-1;i>=0;i--){
+	void emitScopeCleanup(size_t savedSize){
+		for(int i=(int)cleanupStack.size()-1;i>=(int)savedSize;i--){
 			auto& entry=cleanupStack[i];
 			llvm::Function* dtor=findDestructor(entry.first);
 			if(!dtor||dtor->arg_empty())continue;
@@ -1520,15 +1552,10 @@ class Compiler{
 		}
 	}
 	void genScopeExit(size_t savedSize){
-		for(int i=(int)cleanupStack.size()-1;i>=(int)savedSize;i--){
-			auto& entry=cleanupStack[i];
-			llvm::Function* dtor=findDestructor(entry.first);
-			if(!dtor||dtor->arg_empty())continue;
-			auto* ptr=b.CreateBitCast(entry.second,dtor->getArg(0)->getType());
-			b.CreateCall(dtor,{ptr});
-		}
+		emitScopeCleanup(savedSize);
 		cleanupStack.resize(savedSize);
 	}
+	void genCleanupAll(){emitScopeCleanup(0);}
 	void genStmt(AstNode* stmt){
 		if(!curBB)return;
 		if(stmt&&stmt->kind==AstNodeKind::LABEL_STMT){
@@ -1614,7 +1641,7 @@ class Compiler{
 						}
 						auto* paramTy=copyCtor->getFunctionType()->getParamType(1);
 						if(srcVal->getType()!=paramTy)
-							srcVal=genCastValue(srcVal,paramTy);
+							srcVal=genCastValue(srcVal,paramTy,initExpr);
 						b.CreateCall(copyCtor,{alloca,srcVal});
 					}else{
 						val=genExpr(initExpr);
@@ -1622,7 +1649,7 @@ class Compiler{
 							error(decl->line,decl->col,"failed to generate initializer for '"+name+"'");
 							return;
 						}
-						if(val->getType()!=ty)val=genCastValue(val,ty);
+						if(val->getType()!=ty)val=genCastValue(val,ty,initExpr);
 						b.CreateStore(val,alloca);
 					}
 				}else{
@@ -1631,7 +1658,7 @@ class Compiler{
 						error(decl->line,decl->col,"failed to generate initializer for '"+name+"'");
 						return;
 					}
-					if(val->getType()!=ty)val=genCastValue(val,ty);
+					if(val->getType()!=ty)val=genCastValue(val,ty,initExpr);
 					b.CreateStore(val,alloca);
 				}
 			}else{
@@ -1640,7 +1667,7 @@ class Compiler{
 					error(decl->line,decl->col,"failed to generate initializer for '"+name+"'");
 					return;
 				}
-				if(val->getType()!=ty)val=genCastValue(val,ty);
+				if(val->getType()!=ty)val=genCastValue(val,ty,initExpr);
 				b.CreateStore(val,alloca);
 			}
 		}
@@ -1681,11 +1708,14 @@ class Compiler{
 	}
 	void genWhileStmt(AstNode* stmt){
 		llvm::Function* fn=curBB->getParent();
+		size_t cleanupDepth=cleanupStack.size();
 		llvm::BasicBlock* condBB=llvm::BasicBlock::Create(ctx,"while.cond",fn);
 		llvm::BasicBlock* bodyBB=llvm::BasicBlock::Create(ctx,"while.body",fn);
 		llvm::BasicBlock* endBB=llvm::BasicBlock::Create(ctx,"while.end",fn);
 		breakStack.push_back(endBB);
 		continueStack.push_back(condBB);
+		breakCleanupStack.push_back(cleanupDepth);
+		continueCleanupStack.push_back(cleanupDepth);
 		b.CreateBr(condBB);
 		b.SetInsertPoint(condBB);
 		curBB=condBB;
@@ -1698,22 +1728,29 @@ class Compiler{
 		curBB=endBB;
 		breakStack.pop_back();
 		continueStack.pop_back();
+		breakCleanupStack.pop_back();
+		continueCleanupStack.pop_back();
 	}
 	void genForStmt(AstNode* stmt){
 		llvm::Function* fn=curBB->getParent();
 		auto savedLocals=locals;
 		auto savedMioTypes=localMioTypes;
+		size_t breakCleanupDepth=cleanupStack.size();
 		if(stmt->for_stmt.init)genStmt(stmt->for_stmt.init);
+		size_t continueCleanupDepth=cleanupStack.size();
 		llvm::BasicBlock* condBB=llvm::BasicBlock::Create(ctx,"for.cond",fn);
 		llvm::BasicBlock* bodyBB=llvm::BasicBlock::Create(ctx,"for.body",fn);
 		llvm::BasicBlock* updateBB=llvm::BasicBlock::Create(ctx,"for.update",fn);
+		llvm::BasicBlock* normalExitBB=llvm::BasicBlock::Create(ctx,"for.cleanup",fn);
 		llvm::BasicBlock* endBB=llvm::BasicBlock::Create(ctx,"for.end",fn);
 		breakStack.push_back(endBB);
 		continueStack.push_back(updateBB);
+		breakCleanupStack.push_back(breakCleanupDepth);
+		continueCleanupStack.push_back(continueCleanupDepth);
 		b.CreateBr(condBB);
 		b.SetInsertPoint(condBB);
 		curBB=condBB;
-		if(stmt->for_stmt.cond)b.CreateCondBr(genCond(stmt->for_stmt.cond),bodyBB,endBB);
+		if(stmt->for_stmt.cond)b.CreateCondBr(genCond(stmt->for_stmt.cond),bodyBB,normalExitBB);
 		else b.CreateBr(bodyBB);
 		b.SetInsertPoint(bodyBB);
 		curBB=bodyBB;
@@ -1723,18 +1760,31 @@ class Compiler{
 		curBB=updateBB;
 		if(stmt->for_stmt.update)genExpr(stmt->for_stmt.update);
 		b.CreateBr(condBB);
+		b.SetInsertPoint(normalExitBB);
+		curBB=normalExitBB;
+		genScopeExit(breakCleanupDepth);
+		b.CreateBr(endBB);
 		b.SetInsertPoint(endBB);
 		curBB=endBB;
 		breakStack.pop_back();
 		continueStack.pop_back();
+		breakCleanupStack.pop_back();
+		continueCleanupStack.pop_back();
+		cleanupStack.resize(breakCleanupDepth);
 		locals=savedLocals;
 		localMioTypes=savedMioTypes;
 	}
 	void genBreakStmt(){
-		if(!breakStack.empty())b.CreateBr(breakStack.back());
+		if(!breakStack.empty()){
+			emitScopeCleanup(breakCleanupStack.back());
+			b.CreateBr(breakStack.back());
+		}
 	}
 	void genContinueStmt(){
-		if(!continueStack.empty())b.CreateBr(continueStack.back());
+		if(!continueStack.empty()){
+			emitScopeCleanup(continueCleanupStack.back());
+			b.CreateBr(continueStack.back());
+		}
 	}
 	void genGotoStmt(AstNode* stmt){
 		string label=stmt->goto_stmt.label;
@@ -1765,19 +1815,24 @@ class Compiler{
 		b.SetInsertPoint(target);
 	}
 	void genReturnStmt(AstNode* stmt){
-		genCleanupAll();
 		if(stmt->return_stmt.value){
 			llvm::Value* val=genExpr(stmt->return_stmt.value);
+			if(!val){
+				error(stmt->line,stmt->col,"failed to generate return value");
+				return;
+			}
 			llvm::Type* retTy=curFn->getReturnType();
 			if(val->getType()!=retTy){
 				if(val->getType()->isPointerTy()&&retTy->isStructTy()){
 					val=b.CreateLoad(retTy,val);
 				}else{
-					val=genCastValue(val,retTy);
+					val=genCastValue(val,retTy,stmt->return_stmt.value);
 				}
 			}
+			genCleanupAll();
 			b.CreateRet(val);
 		}else{
+			genCleanupAll();
 			b.CreateRetVoid();
 		}
 	}
@@ -1802,7 +1857,7 @@ class Compiler{
 		llvm::Type* valTy=ptr->getType();
 		if(valTy->isPointerTy()){
 			llvm::Type* elemTy=resolveExprType(lhs);
-			if(rhs->getType()!=elemTy)rhs=genCastValue(rhs,elemTy);
+			if(rhs->getType()!=elemTy)rhs=genCastValue(rhs,elemTy,expr->assign.right);
 		}
 		b.CreateStore(rhs,ptr);
 	}
@@ -2209,10 +2264,31 @@ class Compiler{
 			llvm::Value* r=genExpr(node->binary.right);
 			if(r){
 				llvm::Type* paramTy=callee->getFunctionType()->getParamType(1);
-				if(r->getType()!=paramTy)r=genCastValue(r,paramTy);
+				if(r->getType()!=paramTy)r=genCastValue(r,paramTy,node->binary.right);
 				args.push_back(r);
 			}
 			return b.CreateCall(callee,args);
+		}
+		if(node->binary.op==TOK_AND||node->binary.op==TOK_OR){
+			bool isAnd=node->binary.op==TOK_AND;
+			llvm::Value* lhs=genCond(node->binary.left);
+			llvm::BasicBlock* lhsBB=b.GetInsertBlock();
+			llvm::Function* fn=lhsBB->getParent();
+			llvm::BasicBlock* rhsBB=llvm::BasicBlock::Create(ctx,isAnd?"and.rhs":"or.rhs",fn);
+			llvm::BasicBlock* mergeBB=llvm::BasicBlock::Create(ctx,isAnd?"and.end":"or.end",fn);
+			if(isAnd)b.CreateCondBr(lhs,rhsBB,mergeBB);
+			else b.CreateCondBr(lhs,mergeBB,rhsBB);
+			b.SetInsertPoint(rhsBB);
+			curBB=rhsBB;
+			llvm::Value* rhs=genCond(node->binary.right);
+			llvm::BasicBlock* rhsEnd=b.GetInsertBlock();
+			b.CreateBr(mergeBB);
+			b.SetInsertPoint(mergeBB);
+			curBB=mergeBB;
+			auto* result=b.CreatePHI(llvm::Type::getInt1Ty(ctx),2);
+			result->addIncoming(llvm::ConstantInt::get(llvm::Type::getInt1Ty(ctx),isAnd?0:1),lhsBB);
+			result->addIncoming(rhs,rhsEnd);
+			return result;
 		}
 		llvm::Value* l=genExpr(node->binary.left);
 		llvm::Value* r=genExpr(node->binary.right);
@@ -2228,23 +2304,16 @@ class Compiler{
 		llvm::Type* rt=r->getType();
 		bool isFloat=lt->isFloatingPointTy()||rt->isFloatingPointTy();
 		bool isUnsigned=false;
-		{
-			MioType* lmio=resolveExprMioType(node->binary.left);
-			if(lmio){
-				auto mk=lmio->kind;
-				if(mk==MioTypeKind::U8||mk==MioTypeKind::U16||mk==MioTypeKind::U32||mk==MioTypeKind::U64||mk==MioTypeKind::USIZE)
-					isUnsigned=true;
-			}
-		}
+		isUnsigned=isUnsignedMioType(node->binary.left->type);
 		if(isFloat){
-			if(!lt->isFloatingPointTy())l=genCastValue(l,rt);
-			if(!rt->isFloatingPointTy())r=genCastValue(r,lt);
-			if(lt!=rt)r=genCastValue(r,lt);
+			if(!lt->isFloatingPointTy())l=genCastValue(l,rt,node->binary.left);
+			if(!rt->isFloatingPointTy())r=genCastValue(r,lt,node->binary.right);
+			if(lt!=rt)r=genCastValue(r,lt,node->binary.right);
 		}else if(lt->isPointerTy()&&rt->isPointerTy()){
 			if(lt!=rt)r=b.CreatePointerCast(r,lt);
 		}else if(lt->isIntegerTy()&&rt->isIntegerTy()){
-			if(lt->getIntegerBitWidth()<rt->getIntegerBitWidth())l=genCastValue(l,rt);
-			else r=genCastValue(r,lt);
+			if(lt->getIntegerBitWidth()<rt->getIntegerBitWidth())l=genCastValue(l,rt,node->binary.left);
+			else r=genCastValue(r,lt,node->binary.right);
 		}
 		switch(node->binary.op){
 			case TOK_PLUS:
@@ -2316,26 +2385,6 @@ class Compiler{
 				if(lt->isIntegerTy()&&rt->isPointerTy()){r=b.CreatePtrToInt(r,lt);return b.CreateICmpSGE(l,r);}
 				if(isFloat)return b.CreateFCmpOGE(l,r);
 				return isUnsigned?b.CreateICmpUGE(l,r):b.CreateICmpSGE(l,r);
-			case TOK_AND:
-				if(!l->getType()->isIntegerTy(1)){
-					if(l->getType()->isPointerTy())l=b.CreateIsNotNull(l);
-					else l=b.CreateICmpNE(l,llvm::ConstantInt::get(l->getType(),0));
-				}
-				if(!r->getType()->isIntegerTy(1)){
-					if(r->getType()->isPointerTy())r=b.CreateIsNotNull(r);
-					else r=b.CreateICmpNE(r,llvm::ConstantInt::get(r->getType(),0));
-				}
-				return b.CreateLogicalAnd(l,r);
-			case TOK_OR:
-				if(!l->getType()->isIntegerTy(1)){
-					if(l->getType()->isPointerTy())l=b.CreateIsNotNull(l);
-					else l=b.CreateICmpNE(l,llvm::ConstantInt::get(l->getType(),0));
-				}
-				if(!r->getType()->isIntegerTy(1)){
-					if(r->getType()->isPointerTy())r=b.CreateIsNotNull(r);
-					else r=b.CreateICmpNE(r,llvm::ConstantInt::get(r->getType(),0));
-				}
-				return b.CreateLogicalOr(l,r);
 			case TOK_BIT_AND:
 				return b.CreateAnd(l,r);
 			case TOK_BIT_OR:
@@ -2466,7 +2515,7 @@ class Compiler{
 					if(paramIdx<opFunc->arg_size()){
 						llvm::Type* paramTy=opFunc->getArg(paramIdx)->getType();
 						if(args[i]->getType()!=paramTy)
-							args[i]=genCastValue(args[i],paramTy);
+							args[i]=genCastValue(args[i],paramTy,node->call.args[i-1]);
 					}
 				}
 				return b.CreateCall(opFunc,args);
@@ -2498,7 +2547,7 @@ class Compiler{
 							}
 							if(i+1<resolvedCtor->arg_size()){
 								llvm::Type* paramTy=resolvedCtor->getFunctionType()->getParamType(i+1);
-								if(av->getType()!=paramTy)av=genCastValue(av,paramTy);
+								if(av->getType()!=paramTy)av=genCastValue(av,paramTy,node->call.args[i]);
 							}
 							args.push_back(av);
 						}
@@ -2580,7 +2629,7 @@ class Compiler{
 					}
 					if(i+1<ctor->arg_size()){
 						llvm::Type* paramTy=ctor->getFunctionType()->getParamType(i+1);
-						if(av->getType()!=paramTy)av=genCastValue(av,paramTy);
+						if(av->getType()!=paramTy)av=genCastValue(av,paramTy,node->call.args[i]);
 					}
 					args.push_back(av);
 				}
@@ -2763,12 +2812,13 @@ class Compiler{
 							llvm::Value* av=genExpr(a);
 							if(av)args.push_back(av);
 						}
-						for(size_t i=args.size()-(node->call.args.size());i<args.size();i++){
+						size_t argOffset=args.size()-node->call.args.size();
+						for(size_t i=argOffset;i<args.size();i++){
 							size_t paramIdx=i;
 							if(paramIdx<fn->arg_size()){
 								llvm::Type* paramTy=fn->getArg(paramIdx)->getType();
 								if(args[i]->getType()!=paramTy)
-									args[i]=genCastValue(args[i],paramTy);
+									args[i]=genCastValue(args[i],paramTy,node->call.args[i-argOffset]);
 							}else if(fn->isVarArg()){
 								llvm::Type* at=args[i]->getType();
 								if(at->isIntegerTy()){
@@ -2789,7 +2839,7 @@ class Compiler{
 							for(size_t i=0;i<args.size()&&i<fn->arg_size();i++){
 								llvm::Type* paramTy=fn->getArg(i)->getType();
 								if(args[i]->getType()!=paramTy)
-									args[i]=genCastValue(args[i],paramTy);
+									args[i]=genCastValue(args[i],paramTy,node->call.args[i]);
 							}
 							return b.CreateCall(fn,args);
 						}
@@ -2843,7 +2893,7 @@ class Compiler{
 			for(size_t i=0;i<args.size()&&i<ft->getNumParams();i++){
 				llvm::Type* pTy=ft->getParamType(i);
 				if(args[i]->getType()!=pTy)
-					args[i]=genCastValue(args[i],pTy);
+					args[i]=genCastValue(args[i],pTy,node->call.args[i]);
 			}
 			return b.CreateCall(ft,calleeVal,args);
 		}
@@ -2872,7 +2922,7 @@ class Compiler{
 			}
 			if(i<fn->arg_size()){
 				llvm::Type* paramTy=fn->getArg(i)->getType();
-				if(av->getType()!=paramTy)av=genCastValue(av,paramTy);
+				if(av->getType()!=paramTy)av=genCastValue(av,paramTy,node->call.args[i]);
 			}else if(fn->isVarArg()){
 				llvm::Type* at=av->getType();
 				if(at->isIntegerTy()){
@@ -2900,7 +2950,7 @@ class Compiler{
 							return nullptr;
 						}
 						llvm::Type* paramTy=fn->getArg(i)->getType();
-						if(dv->getType()!=paramTy)dv=genCastValue(dv,paramTy);
+						if(dv->getType()!=paramTy)dv=genCastValue(dv,paramTy,funcDef->func_def.params[i].default_val);
 						args.push_back(dv);
 					}
 				}
@@ -2936,7 +2986,7 @@ class Compiler{
 			llvm::Value* idx=genExpr(node->index_expr.index);
 			if(idx){
 				llvm::Type* paramTy=callee->getFunctionType()->getParamType(1);
-				if(idx->getType()!=paramTy)idx=genCastValue(idx,paramTy);
+				if(idx->getType()!=paramTy)idx=genCastValue(idx,paramTy,node->index_expr.index);
 				args.push_back(idx);
 			}
 			return b.CreateCall(callee,args);
@@ -3151,7 +3201,7 @@ class Compiler{
 				error(node->line,node->col,"failed to generate array element "+std::to_string(i));
 				return nullptr;
 			}
-			if(ev->getType()!=elemTy)ev=genCastValue(ev,elemTy);
+			if(ev->getType()!=elemTy)ev=genCastValue(ev,elemTy,node->array_lit.elements[i]);
 			llvm::Value* ptr=b.CreateGEP(arrTy,alloca,{llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx),0),llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx),i)});
 			b.CreateStore(ev,ptr);
 		}
@@ -3168,7 +3218,7 @@ class Compiler{
 			return nullptr;
 		}
 		llvm::Type* target=convertType(node->cast_expr.target_type);
-		return genCastValue(v,target);
+		return genCastValue(v,target,node->cast_expr.expr);
 	}
 	llvm::Value* genAssignExpr(AstNode* node){
 		if(!node||!node->assign.left||!node->assign.right){
@@ -3195,7 +3245,7 @@ class Compiler{
 				llvm::Value* r=genExpr(node->assign.right);
 				if(r){
 					llvm::Type* paramTy=callee->getFunctionType()->getParamType(1);
-					if(r->getType()!=paramTy)r=genCastValue(r,paramTy);
+					if(r->getType()!=paramTy)r=genCastValue(r,paramTy,node->assign.right);
 					args.push_back(r);
 				}
 				return b.CreateCall(callee,args);
@@ -3215,7 +3265,7 @@ class Compiler{
 		llvm::Type* valTy=ptr->getType();
 		if(valTy->isPointerTy()){
 			llvm::Type* elemTy=resolveExprType(node->assign.left);
-			if(rhs->getType()!=elemTy)rhs=genCastValue(rhs,elemTy);
+			if(rhs->getType()!=elemTy)rhs=genCastValue(rhs,elemTy,node->assign.right);
 			if(node->assign.op!=TOK_ASSIGN){
 				llvm::Value* lhs=b.CreateLoad(elemTy,ptr);
 				switch(node->assign.op){
@@ -3532,20 +3582,32 @@ public:
 				return lld::coff::link(args,llvm::outs(),llvm::errs(),false,false);
 			}
 			case llvm::Triple::ELF:{
-				string cmd="cc";
-				for(const auto& obj:objPaths){
-					cmd+=" "+obj;
+				auto ccPath=llvm::sys::findProgramByName("cc");
+				if(!ccPath){
+					fprintf(stderr,"error: cannot find C compiler 'cc': %s\n",ccPath.getError().message().c_str());
+					return false;
 				}
-				cmd+=" -o "+exePath;
+				std::vector<string> argStorage;
+				argStorage.reserve(1+objPaths.size()+3+linkLibs.size());
+				argStorage.push_back("cc");
+				for(const auto& obj:objPaths)argStorage.push_back(obj);
+				argStorage.push_back("-o");
+				argStorage.push_back(exePath);
 				if(staticLink){
-					cmd+=" -static";
+					argStorage.push_back("-static");
 				}
-				for(const auto& lib:linkLibs){
-					cmd+=" "+lib;
-				}
-				int ret=std::system(cmd.c_str());
+				for(const auto& lib:linkLibs)argStorage.push_back(lib);
+				std::vector<llvm::StringRef> args;
+				args.reserve(argStorage.size());
+				for(const auto& arg:argStorage)args.emplace_back(arg);
+				string executionError;
+				bool executionFailed=false;
+				int ret=llvm::sys::ExecuteAndWait(*ccPath,args,std::nullopt,{},0,0,&executionError,&executionFailed);
 				if(ret!=0){
-					fprintf(stderr,"error: linking failed\n");
+					if(!executionError.empty())
+						fprintf(stderr,"error: failed to execute C compiler: %s\n",executionError.c_str());
+					else
+						fprintf(stderr,"error: linking failed (cc exited with status %d)\n",ret);
 					return false;
 				}
 				return true;
@@ -3593,6 +3655,122 @@ public:
 	static bool isAssemblyFile(const string& path){
 		return path.size()>2&&path.substr(path.size()-2)==".s";
 	}
+	static void updateCacheField(llvm::SHA256& hash,const string& field){
+		hash.update(std::to_string(field.size()));
+		hash.update(":");
+		hash.update(llvm::StringRef(field.data(),field.size()));
+	}
+	static string sha256Hex(const string& data){
+		llvm::SHA256 hash;
+		hash.update(llvm::StringRef(data.data(),data.size()));
+		auto digest=hash.final();
+		string result;
+		result.reserve(digest.size()*2);
+		for(uint8_t byte:digest){
+			char encoded[3];
+			snprintf(encoded,sizeof(encoded),"%02x",byte);
+			result+=encoded;
+		}
+		return result;
+	}
+	static bool readBinaryFile(const string& path,string& content){
+		std::ifstream file(path,std::ios::binary);
+		if(!file.is_open())return false;
+		std::ostringstream buffer;
+		buffer<<file.rdbuf();
+		if(file.bad())return false;
+		content=buffer.str();
+		return true;
+	}
+	static bool createCacheFingerprint(
+		const string& input_file,
+		const string& source,
+		const Parser& parser,
+		const std::unordered_map<string,int>& macros,
+		const std::vector<string>& include_paths,
+		const std::vector<string>& link_libs,
+		bool emit_asm,
+		bool compile_only,
+		bool static_link,
+		bool release,
+		int opt_level,
+		const std::unordered_map<string,string>& extern_modules,
+		string& fingerprint,
+		string& unreadable_dependency
+	){
+		llvm::SHA256 hash;
+		auto add=[&](const string& field){updateCacheField(hash,field);};
+		add("mioc-release-cache-v2");
+		add(__DATE__ " " __TIME__);
+		add(LLVM_VERSION_STRING);
+		add(input_file);
+		add(source);
+		add(llvm::sys::getProcessTriple());
+		add(std::to_string(emit_asm));
+		add(std::to_string(compile_only));
+		add(std::to_string(static_link));
+		add(std::to_string(release));
+		add(std::to_string(opt_level));
+		add("include-paths");
+		add(std::to_string(include_paths.size()));
+		for(const auto& path:include_paths)add(path);
+		std::vector<std::pair<string,int>> sortedMacros(macros.begin(),macros.end());
+		std::sort(sortedMacros.begin(),sortedMacros.end(),[](const auto& a,const auto& b){return a.first<b.first;});
+		add("macros");
+		add(std::to_string(sortedMacros.size()));
+		for(const auto& macro:sortedMacros){
+			add(macro.first);
+			add(std::to_string(macro.second));
+		}
+		std::vector<std::pair<string,string>> sortedModules(extern_modules.begin(),extern_modules.end());
+		std::sort(sortedModules.begin(),sortedModules.end(),[](const auto& a,const auto& b){return a.first<b.first;});
+		add("extern-modules");
+		add(std::to_string(sortedModules.size()));
+		for(const auto& module:sortedModules){
+			add(module.first);
+			add(module.second);
+		}
+		add("link-libraries");
+		add(std::to_string(link_libs.size()));
+		for(const auto& lib:link_libs)add(lib);
+		add("dependencies");
+		add(std::to_string(parser.imported_files.size()));
+		for(const auto& dependency:parser.imported_files){
+			auto content=parser.imported_file_contents.find(dependency);
+			if(content==parser.imported_file_contents.end()){
+				unreadable_dependency=dependency;
+				return false;
+			}
+			add(dependency);
+			add(content->second);
+		}
+		auto digest=hash.final();
+		fingerprint.clear();
+		fingerprint.reserve(digest.size()*2);
+		for(uint8_t byte:digest){
+			char encoded[3];
+			snprintf(encoded,sizeof(encoded),"%02x",byte);
+			fingerprint+=encoded;
+		}
+		return true;
+	}
+	static bool fileSHA256(const string& path,string& digest){
+		string content;
+		if(!readBinaryFile(path,content))return false;
+		digest=sha256Hex(content);
+		return true;
+	}
+	static void writeCacheMetadata(const string& cachePath,const string& fingerprint,const string& objectPath){
+		string objectDigest;
+		if(!fileSHA256(objectPath,objectDigest)){
+			fprintf(stderr,"warning: unable to fingerprint cached object '%s'\n",objectPath.c_str());
+			return;
+		}
+		std::ofstream metadata(cachePath,std::ios::binary|std::ios::trunc);
+		if(!metadata||!(metadata<<fingerprint<<'\n'<<objectDigest<<'\n')){
+			fprintf(stderr,"warning: unable to write release cache metadata '%s'\n",cachePath.c_str());
+		}
+	}
 	bool compiling(
 		const string& input_file,
 		const string& output_file,
@@ -3634,6 +3812,7 @@ public:
 		Lexer lexer(source,input_file,macros);
 		Parser parser(&lexer,input_file,include_paths,extern_modules);
 		AstNode* program=parser.parse();
+		lexer.releaseConsumedTokens();
 		if(!program) return false;
 		if(g_error_count){
 			delete program;
@@ -3648,16 +3827,22 @@ public:
 		size_t dot2=base_name.find_last_of('.');
 		if(dot2!=string::npos)base_name=base_name.substr(0,dot2);
 		bool useCache=false;
-		if(release){
-			string cache_obj_path=base_name+".o";
-			mio_stat_t st;
-			if(mio_stat(cache_obj_path.c_str(),&st)==0){
-				mio_stat_t src_st;
-				if(mio_stat(input_file.c_str(),&src_st)==0){
-					if(st.st_mtime>=src_st.st_mtime){
-						useCache=true;
-						fprintf(stdout,"[cache] using cached object file '%s'\n",cache_obj_path.c_str());
-					}
+		string cache_obj_path=base_name+".o";
+		string cache_metadata_path=cache_obj_path+".mioc-cache";
+		string cache_fingerprint;
+		bool cacheFingerprintReady=false;
+		bool cacheEligible=release&&!emit_asm&&!isLLVMFile(output_file)&&!isAssemblyFile(output_file)&&(!compile_only||isObjectFile(output_file));
+		if(cacheEligible){
+			string unreadableDependency;
+			cacheFingerprintReady=createCacheFingerprint(input_file,source,parser,macros,include_paths,link_libs,emit_asm,compile_only,static_link,release,opt_level,extern_modules,cache_fingerprint,unreadableDependency);
+			if(!cacheFingerprintReady){
+				fprintf(stderr,"warning: release cache disabled; unable to read dependency '%s'\n",unreadableDependency.c_str());
+			}else{
+				std::ifstream metadata(cache_metadata_path,std::ios::binary);
+				string storedFingerprint,storedObjectDigest,actualObjectDigest;
+				if(metadata&&std::getline(metadata,storedFingerprint)&&std::getline(metadata,storedObjectDigest)&&storedFingerprint==cache_fingerprint&&fileSHA256(cache_obj_path,actualObjectDigest)&&storedObjectDigest==actualObjectDigest){
+					useCache=true;
+					fprintf(stdout,"[cache] using cached object file '%s'\n",cache_obj_path.c_str());
 				}
 			}
 		}
@@ -3685,6 +3870,8 @@ public:
 			string obj_path=output_file.empty()?base_name+".o":output_file;
 			optimizeModule();
 			ok=emitObject(obj_path);
+			if(ok&&cacheEligible&&cacheFingerprintReady&&obj_path==cache_obj_path)
+				writeCacheMetadata(cache_metadata_path,cache_fingerprint,obj_path);
 			if(ok)fprintf(stdout,"Generated: %s\n",obj_path.c_str());
 		}else{
 			string obj_path=base_name+".o";
@@ -3695,6 +3882,8 @@ public:
 				delete program;
 				return false;
 			}
+			if(cacheEligible&&cacheFingerprintReady)
+				writeCacheMetadata(cache_metadata_path,cache_fingerprint,obj_path);
 			string exe_path=output_file.empty()?base_name+getExeExtension():output_file;
 			ok=linkExecutable(obj_path,exe_path,static_link,link_libs,bundled_lib_path);
 			if(ok){

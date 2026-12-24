@@ -43,7 +43,7 @@ if ($code -ne 0) {
 }
 
 Write-Host "Linking carico.exe..."
-$out = & $GXX $mzobjs "$OBJ\main.o" -o "$BIN\carico.exe" -L"$LIB" -static "-Wl,--start-group" -lcurl -lssl -lcrypto -lz -lwldap32 -lbcrypt -ladvapi32 -lcrypt32 -lsecur32 -lws2_32 -liphlpapi -lssh2 -lbrotlidec -lbrotlicommon -lzstd -lnghttp2 -lngtcp2_crypto_ossl -lngtcp2 -lgdi32 -lnghttp3 -lpsl -lunistring -liconv -lidn2 "-Wl,--end-group" 2>&1
+$out = & $GXX $mzobjs "$OBJ\main.o" -o "$BIN\carico.exe" -L"$LIB" -static "-Wl,--start-group" -lcurl -lssl -lcrypto -lz -lwldap32 -lbcrypt -ladvapi32 -luser32 -lcrypt32 -lsecur32 -lws2_32 -liphlpapi -lssh2 -lbrotlidec -lbrotlicommon -lzstd -lnghttp2 -lngtcp2_crypto_ossl -lngtcp2 -lgdi32 -lnghttp3 -lpsl -lunistring -liconv -lidn2 "-Wl,--end-group" 2>&1
 $code = $LASTEXITCODE
 if ($code -ne 0) {
 	Write-Host "Link failed (exit code $code)"

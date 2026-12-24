@@ -24,6 +24,7 @@ static void print_help(const char* prog){
 	printf("  build [--force] [mioc args] resolve lock, install deps and build (requires carico.toml)\n");
 	printf("  run [--force] [mioc args]   resolve lock, install deps, build and run (requires carico.toml)\n");
 	printf("  mirror [url]           show or set registry mirror\n");
+	printf("  setup                  configure Carico's command PATH\n");
 	printf("  -V, --version          show version\n");
 }
 
@@ -33,11 +34,212 @@ static void parse_name_version(const string& arg,string& name,string& version){
 	else{name=arg.substr(0,at);version=arg.substr(at+1);}
 }
 
+#ifdef _WIN32
+static std::wstring expand_windows_environment(const std::wstring& value){
+	DWORD size=ExpandEnvironmentStringsW(value.c_str(),nullptr,0);
+	if(!size)return value;
+	std::vector<wchar_t> buffer(size);
+	DWORD written=ExpandEnvironmentStringsW(value.c_str(),buffer.data(),size);
+	if(!written||written>size)return value;
+	return std::wstring(buffer.data());
+}
+
+static std::wstring normalize_windows_path(std::wstring value){
+	while(!value.empty()&&(value.front()==L' '||value.front()==L'\t'))value.erase(value.begin());
+	while(!value.empty()&&(value.back()==L' '||value.back()==L'\t'))value.pop_back();
+	if(value.size()>=2&&value.front()==L'"'&&value.back()==L'"')
+		value=value.substr(1,value.size()-2);
+	std::replace(value.begin(),value.end(),L'/',L'\\');
+	while(value.size()>3&&value.back()==L'\\')value.pop_back();
+	return value;
+}
+
+static bool same_windows_path(const std::wstring& left,const std::wstring& right){
+	std::wstring expanded_left=normalize_windows_path(expand_windows_environment(left));
+	std::wstring expanded_right=normalize_windows_path(expand_windows_environment(right));
+	return !expanded_left.empty()&&!expanded_right.empty()&&
+		CompareStringOrdinal(expanded_left.c_str(),static_cast<int>(expanded_left.size()),
+			expanded_right.c_str(),static_cast<int>(expanded_right.size()),TRUE)==CSTR_EQUAL;
+}
+
+static bool windows_user_bin_dir(std::wstring& path){
+	DWORD size=GetEnvironmentVariableW(L"USERPROFILE",nullptr,0);
+	const wchar_t* variable=L"USERPROFILE";
+	if(!size){
+		size=GetEnvironmentVariableW(L"HOME",nullptr,0);
+		variable=L"HOME";
+	}
+	if(!size)return false;
+	std::vector<wchar_t> buffer(size);
+	DWORD written=GetEnvironmentVariableW(variable,buffer.data(),size);
+	if(!written||written>=size)return false;
+	path.assign(buffer.data(),written);
+	if(!path.empty()&&path.back()!=L'\\'&&path.back()!=L'/')path.push_back(L'\\');
+	path+=L".carico\\bin";
+	return true;
+}
+
+static int setup_windows_path(){
+	std::wstring bin_dir;
+	if(!windows_user_bin_dir(bin_dir)){
+		fprintf(stderr,"error: USERPROFILE and HOME are not set\n");
+		return 1;
+	}
+	HKEY key=nullptr;
+	LONG status=RegCreateKeyExW(HKEY_CURRENT_USER,L"Environment",0,nullptr,0,
+		KEY_QUERY_VALUE|KEY_SET_VALUE,nullptr,&key,nullptr);
+	if(status!=ERROR_SUCCESS){
+		fprintf(stderr,"error: cannot open current user's environment registry key (code %ld)\n",static_cast<long>(status));
+		return 1;
+	}
+	DWORD type=REG_EXPAND_SZ;
+	DWORD size=0;
+	status=RegQueryValueExW(key,L"Path",nullptr,&type,nullptr,&size);
+	std::wstring current_path;
+	if(status==ERROR_SUCCESS){
+		if(type!=REG_SZ&&type!=REG_EXPAND_SZ){
+			RegCloseKey(key);
+			fprintf(stderr,"error: current user's PATH has an unsupported registry type\n");
+			return 1;
+		}
+		std::vector<wchar_t> buffer(size/sizeof(wchar_t)+1,L'\0');
+		status=RegQueryValueExW(key,L"Path",nullptr,&type,
+			reinterpret_cast<LPBYTE>(buffer.data()),&size);
+		if(status!=ERROR_SUCCESS){
+			RegCloseKey(key);
+			fprintf(stderr,"error: cannot read current user's PATH (code %ld)\n",static_cast<long>(status));
+			return 1;
+		}
+		current_path.assign(buffer.data());
+	}else if(status!=ERROR_FILE_NOT_FOUND){
+		RegCloseKey(key);
+		fprintf(stderr,"error: cannot read current user's PATH (code %ld)\n",static_cast<long>(status));
+		return 1;
+	}
+	size_t start=0;
+	while(start<=current_path.size()){
+		size_t end=current_path.find(L';',start);
+		if(end==std::wstring::npos)end=current_path.size();
+		if(same_windows_path(current_path.substr(start,end-start),bin_dir)){
+			RegCloseKey(key);
+			printf("Carico's command directory is already in the current user's PATH\n");
+			return 0;
+		}
+		if(end==current_path.size())break;
+		start=end+1;
+	}
+	if(!current_path.empty())current_path.push_back(L';');
+	current_path+=bin_dir;
+	status=RegSetValueExW(key,L"Path",0,type,
+		reinterpret_cast<const BYTE*>(current_path.c_str()),
+		static_cast<DWORD>((current_path.size()+1)*sizeof(wchar_t)));
+	RegCloseKey(key);
+	if(status!=ERROR_SUCCESS){
+		fprintf(stderr,"error: cannot update current user's PATH (code %ld)\n",static_cast<long>(status));
+		return 1;
+	}
+	DWORD_PTR result=0;
+	if(!SendMessageTimeoutW(HWND_BROADCAST,WM_SETTINGCHANGE,0,
+		reinterpret_cast<LPARAM>(L"Environment"),SMTO_ABORTIFHUNG,5000,&result))
+		printf("warning: PATH was saved, but Windows could not notify running applications\n");
+	printf("Added Carico's command directory to the current user's PATH\n");
+	printf("Open a new terminal to use installed commands.\n");
+	return 0;
+}
+#else
+static int setup_unix_path(){
+	const char* home=getenv("HOME");
+	if(!home||!*home){
+		fprintf(stderr,"error: HOME is not set\n");
+		return 1;
+	}
+	const char* shell_env=getenv("SHELL");
+	string shell=shell_env&&*shell_env?fs::path(shell_env).filename().string():"";
+	string config_path;
+	string path_line;
+	if(shell=="bash"){
+		config_path=join_path(home,".bashrc");
+		path_line="export PATH=\"$HOME/.carico/bin:$PATH\"";
+	}else if(shell=="zsh"){
+		config_path=join_path(home,".zshrc");
+		path_line="export PATH=\"$HOME/.carico/bin:$PATH\"";
+	}else if(shell=="fish"){
+		config_path=join_path(home,".config/fish/config.fish");
+		path_line="fish_add_path \"$HOME/.carico/bin\"";
+	}else{
+		config_path=join_path(home,".profile");
+		path_line="export PATH=\"$HOME/.carico/bin:$PATH\"";
+	}
+	string bin_dir=join_path(home,".carico/bin");
+	if(!make_dirs(bin_dir)){
+		fprintf(stderr,"error: cannot create command directory: %s\n",bin_dir.c_str());
+		return 1;
+	}
+	string parent=fs::path(config_path).parent_path().string();
+	if(!make_dirs(parent)){
+		fprintf(stderr,"error: cannot create shell configuration directory: %s\n",parent.c_str());
+		return 1;
+	}
+	string contents;
+	if(fs::exists(config_path)){
+		std::ifstream in(config_path,std::ios::binary);
+		if(!in){
+			fprintf(stderr,"error: cannot read shell configuration: %s\n",config_path.c_str());
+			return 1;
+		}
+		std::ostringstream buffer;
+		buffer<<in.rdbuf();
+		if(in.bad()){
+			fprintf(stderr,"error: failed reading shell configuration: %s\n",config_path.c_str());
+			return 1;
+		}
+		contents=buffer.str();
+		std::istringstream lines(contents);
+		string existing_line;
+		while(std::getline(lines,existing_line)){
+			if(trim(existing_line)==path_line){
+				printf("Carico's command directory is already configured in %s\n",config_path.c_str());
+				return 0;
+			}
+		}
+	}
+	std::ofstream out(config_path,std::ios::binary|std::ios::app);
+	if(!out){
+		fprintf(stderr,"error: cannot update shell configuration: %s\n",config_path.c_str());
+		return 1;
+	}
+	if(!contents.empty()&&contents.back()!='\n')out<<'\n';
+	out<<path_line<<'\n';
+	if(!out){
+		fprintf(stderr,"error: failed writing shell configuration: %s\n",config_path.c_str());
+		return 1;
+	}
+	printf("Added Carico's command directory to %s\n",config_path.c_str());
+	printf("Open a new terminal or reload your shell configuration to use installed commands.\n");
+	return 0;
+}
+#endif
+
+static int setup_path(){
+#ifdef _WIN32
+	return setup_windows_path();
+#else
+	return setup_unix_path();
+#endif
+}
+
 int main(int argc,char** argv){
 	if(argc<2){print_help(argv[0]);return 0;}
 	string cmd=argv[1];
 	if(cmd=="-V"||cmd=="--version"){printf("carico 0.1.0\n");return 0;}
 	if(cmd=="help"||cmd=="-h"||cmd=="--help"){print_help(argv[0]);return 0;}
+	if(cmd=="setup"){
+		if(argc!=2){
+			fprintf(stderr,"error: 'setup' does not accept arguments\n");
+			return 1;
+		}
+		return setup_path();
+	}
 	curl_global_init(CURL_GLOBAL_DEFAULT);
 	int rc=0;
 	if(cmd=="add"){

@@ -164,6 +164,8 @@ int main(int argc,char* argv[]){
 			string ext=hasExt?"":".a";
 			tryPath(compiler_dir+"/lib/lib"+lib,ext);
 			tryPath(compiler_dir+"/../lib/lib"+lib,ext);
+			if(!found&&lib=="compiler_rt.builtins")
+				tryPath(compiler_dir+"/../lib/"+lib,ext);
 			if(!found)resolved_libs.push_back(lib);
 #endif
 		}

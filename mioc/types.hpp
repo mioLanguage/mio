@@ -116,6 +116,7 @@ public:
 		col=other.col;
 		filename=other.filename;
 		is_const=other.is_const;
+		is_variadic=other.is_variadic;
 		value_args=std::move(other.value_args);
 		arg_order=std::move(other.arg_order);
 		base_type=other.base_type;

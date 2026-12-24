@@ -158,8 +158,8 @@ else
 fi
 
 if [ -n "$BUILTINS_LIB" ] && [ -f "$BUILTINS_LIB" ]; then
-    cp "$BUILTINS_LIB" "$LIB_DIR/compiler_rt.builtins.a"
-    echo "  Bundled compiler-rt builtins as $LIB_DIR/compiler_rt.builtins.a"
+    cp "$BUILTINS_LIB" "$LIB_DIR/libcompiler_rt.builtins.a"
+    echo "  Bundled compiler-rt builtins as $LIB_DIR/libcompiler_rt.builtins.a"
 else
     echo "  Warning: compiler-rt builtins not found"
 fi

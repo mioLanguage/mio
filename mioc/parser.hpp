@@ -9,7 +9,7 @@
 #include<unordered_map>
 #include<sstream>
 #include<cstdio>
-static int g_error_count=0;
+extern int g_error_count;
 using std::string;
 #include<cstdlib>
 extern FilenamePool g_filename_pool;
@@ -22,6 +22,7 @@ public:
 	bool in_template_param=false;
 	std::vector<string> include_paths;
 	std::vector<string> imported_files;
+	std::unordered_map<string,string> imported_file_contents;
 	std::unordered_set<string> class_names;
 	std::unordered_map<string,std::unordered_map<string,bool>> class_virtual_methods;
 	std::unordered_map<string,std::unordered_set<string>> class_method_names;
@@ -159,17 +160,25 @@ private:
 		if(f){fclose(f);return true;}
 		return false;
 	}
-	string read_file_content(const string& path){
+	bool read_file_content(const string& path,string& content){
 		FILE* f=fopen(path.c_str(),"rb");
-		if(!f)return "";
-		fseek(f,0,SEEK_END);
+		if(!f)return false;
+		if(fseek(f,0,SEEK_END)!=0){
+			fclose(f);
+			return false;
+		}
 		long size=ftell(f);
-		fseek(f,0,SEEK_SET);
-		string buf(size,'\0');
-		size_t read_bytes=fread(&buf[0],1,size,f);
+		if(size<0||fseek(f,0,SEEK_SET)!=0){
+			fclose(f);
+			return false;
+		}
+		string buf(static_cast<size_t>(size),'\0');
+		size_t read_bytes=size>0?fread(&buf[0],1,static_cast<size_t>(size),f):0;
+		bool read_ok=read_bytes==static_cast<size_t>(size)&&!ferror(f);
 		fclose(f);
-		if(read_bytes!=(size_t)size)return "";
-		return buf;
+		if(!read_ok)return false;
+		content=std::move(buf);
+		return true;
 	}
 	bool is_imported(const string& path){
 		for(const auto& p:imported_files)
@@ -201,7 +210,8 @@ private:
 	string main_file_of_dir(const string& dir){
 		string cfg=join_path(dir,"carico.toml");
 		if(!file_exists(cfg))return "";
-		string content=read_file_content(cfg);
+		string content;
+		if(!read_file_content(cfg,content))return "";
 		std::istringstream ss(content);
 		string line;
 		bool in_package=false;
@@ -312,17 +322,18 @@ private:
 	AstNode* parse_import_file(const string& resolved,const string& display_path,int line,int col){
 		if(is_imported(resolved))return nullptr;
 		mark_imported(resolved);
-		string source=read_file_content(resolved);
-		if(source.empty()){
+		string source;
+		if(!read_file_content(resolved,source)){
 			error("cannot read imported file '"+display_path+"'");
 			return nullptr;
 		}
+		auto sourceIt=imported_file_contents.emplace(resolved,std::move(source)).first;
 		auto* old_lexer=lexer;
 		auto* old_cur=cur;
 		auto* old_peek=peek;
 		string old_filename=filename;
 		string norm_resolved=normalize_path(resolved);
-		auto* new_lexer=new Lexer(source,norm_resolved,old_lexer->get_macros());
+		auto* new_lexer=new Lexer(sourceIt->second,norm_resolved,old_lexer->get_macros());
 		lexer=new_lexer;
 		filename=norm_resolved;
 		cur=new_lexer->current;

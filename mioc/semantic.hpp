@@ -30,7 +30,9 @@ public:
 			}
 		}
 		MioType* cloned=new MioType(*original);
+		delete cloned->base_type;
 		cloned->base_type=nullptr;
+		for(auto* paramType:cloned->param_types)delete paramType;
 		cloned->param_types.clear();
 		if(original->base_type){
 			cloned->base_type=cloneType(original->base_type);
@@ -154,11 +156,22 @@ public:
 				cloned->bool_lit.value=node->bool_lit.value;
 				return cloned;
 			}
+			case AstNodeKind::CHAR_LIT:{
+				auto* cloned=new AstNode(AstNodeKind::CHAR_LIT,node->line,node->col,fn);
+				cloned->char_lit.value=node->char_lit.value;
+				return cloned;
+			}
 			case AstNodeKind::CALL_EXPR:{
 				auto* cloned=new AstNode(AstNodeKind::CALL_EXPR,node->line,node->col,fn);
 				cloned->call.callee=cloneNode(node->call.callee);
 				for(auto* arg : node->call.args){
 					cloned->call.args.push_back(cloneNode(arg));
+				}
+				for(const auto& arg:node->call.template_args){
+					if(arg.is_type)
+						cloned->call.template_args.push_back({true,cloneType(arg.type_val),nullptr});
+					else
+						cloned->call.template_args.push_back({false,nullptr,cloneNode(arg.expr_val)});
 				}
 				return cloned;
 			}
@@ -1715,6 +1728,11 @@ private:
 						}
 					}
 				}
+				if(!found&&templateMap.count(calleeName)>0){
+					auto deduced=tryDeduceTemplateArgs(calleeName,node);
+					if(!deduced.empty())
+						node->call.template_args=deduced;
+				}
 				if(!found&&templateMap.count(calleeName)==0){
 					bool templateFound=false;
 					for(auto& impNs:importedNamespaces){
@@ -2844,11 +2862,14 @@ private:
 		auto* templateDef=it->second.second;
 		if(templateDef->kind!=AstNodeKind::FUNC_DEF) return {};
 		auto& params=templateDef->func_def.params;
-		if(params.size()!=node->call.args.size()) return {};
+		if(node->call.args.size()>params.size()) return {};
+		for(size_t i=node->call.args.size();i<params.size();i++){
+			if(!params[i].default_val)return {};
+		}
 		size_t typeParamCount=0;
 		for(auto& p:typeParams) if(p.is_type) typeParamCount++;
 		std::vector<MioType*> deduced(typeParamCount,nullptr);
-		for(size_t i=0;i<params.size();i++){
+		for(size_t i=0;i<node->call.args.size();i++){
 			MioType* paramType=params[i].type;
 			if(!paramType) continue;
 			MioType* argType=resolveExprMioType(node->call.args[i]);
@@ -3030,15 +3051,16 @@ private:
 		else if(!funcName.empty()&&funcName[0]=='~'&&funcName.substr(1)==def->func_def.class_name) funcName="~"+shortName;
 		auto* inst=ast_new_func_def(funcName,retType,nullptr,def->func_def.is_static,def->line,def->col,def->filename);
 		inst->func_def.class_name=instClassName;
+		AstCloner cloner;
+		cloner.typeSubst=&typeSubst;
+		cloner.exprSubst=&exprSubst;
+		cloner.fn=def->filename;
 		for(auto& p:def->func_def.params){
 			MioType* pt=substituteType(p.type,typeSubst);
-			inst->func_def.params.push_back({p.name,pt,nullptr});
+			AstNode* defaultVal=p.default_val?cloner.cloneNode(p.default_val):nullptr;
+			inst->func_def.params.push_back({p.name,pt,defaultVal});
 		}
 		if(def->func_def.body){
-			AstCloner cloner;
-			cloner.typeSubst=&typeSubst;
-			cloner.exprSubst=&exprSubst;
-			cloner.fn=def->filename;
 			inst->func_def.body=cloner.cloneNode(def->func_def.body);
 		}
 		inst->func_def.is_operator=def->func_def.is_operator;
@@ -3079,15 +3101,16 @@ private:
 		inst->func_def.is_override=def->func_def.is_override;
 		inst->func_def.is_pure_virtual=def->func_def.is_pure_virtual;
 		inst->func_def.class_name=def->func_def.class_name;
+		AstCloner cloner;
+		cloner.typeSubst=&typeSubst;
+		cloner.exprSubst=&exprSubst;
+		cloner.fn=def->filename;
 		for(auto& p:def->func_def.params){
 			MioType* pt=substituteType(p.type,typeSubst);
-			inst->func_def.params.push_back({p.name,pt,nullptr});
+			AstNode* defaultVal=p.default_val?cloner.cloneNode(p.default_val):nullptr;
+			inst->func_def.params.push_back({p.name,pt,defaultVal});
 		}
 		if(def->func_def.body){
-			AstCloner cloner;
-			cloner.typeSubst=&typeSubst;
-			cloner.exprSubst=&exprSubst;
-			cloner.fn=def->filename;
 			inst->func_def.body=cloner.cloneNode(def->func_def.body);
 		}
 		return inst;

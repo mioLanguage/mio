@@ -6,9 +6,9 @@ Carico 是 Mio 的包管理器。它可以解析并安装依赖、为项目维�
 
 - 安装 `carico` 和 Mio 编译器 `mioc`。
 - 编译包中的命令行程序时，Carico 会调用 `mioc`。请将 `mioc` 放在 `carico` 可执行文件旁边，或确保 `mioc` 可从 `PATH` 找到。
-- 将 Carico 安装的命令目录加入 `PATH`：
-  - Linux/macOS：`~/.carico/bin`
-  - Windows：`%USERPROFILE%\.carico\bin`
+- 运行 `carico setup` 将 Carico 命令目录加入用户 `PATH` 或 shell 配置。Windows 会更新当前用户的 PATH 注册表项；Linux/macOS 会更新 shell 配置文件。
+
+Linux/macOS 上，`carico setup` 根据 `$SHELL` 更新 Bash、Zsh 或 Fish 的配置文件；无法识别 shell 时更新 `~/.profile`。重复运行不会重复添加配置。Windows 上也可重复运行；新开的终端会继承 PATH 更新，已打开的终端需重新启动。
 
 ## 包清单
 
@@ -44,6 +44,9 @@ path = "src/check.mio"
 # 安装指定包，不要求当前目录有项目
 carico install some-package
 carico install some-package@1.2.3
+
+# 配置 Carico 命令目录
+carico setup
 
 # 将包添加到当前项目的 carico.toml，并安装
 carico add some-package
@@ -104,9 +107,9 @@ Carico is the package manager for Mio. It resolves and installs dependencies, ma
 
 - Install `carico` and the Mio compiler, `mioc`.
 - Carico invokes `mioc` when compiling package binaries. Put `mioc` beside the `carico` executable or make it available on `PATH`.
-- Add Carico's binary directory to `PATH`:
-  - Linux/macOS: `~/.carico/bin`
-  - Windows: `%USERPROFILE%\.carico\bin`
+- Run `carico setup` to add Carico's command directory to your user `PATH` or shell configuration. Windows updates the current user's PATH registry value; Linux/macOS updates the shell configuration.
+
+On Linux/macOS, `carico setup` updates the Bash, Zsh, or Fish configuration selected by `$SHELL`; if the shell is not recognized, it updates `~/.profile`. Repeated runs do not duplicate the entry. On Windows, repeated runs are also safe; new terminals inherit the PATH change, but already-open terminals must be restarted.
 
 ## Package manifest
 
@@ -142,6 +145,9 @@ You can declare multiple `[[bin]]` targets:
 # Install a package without requiring a project in the current directory
 carico install some-package
 carico install some-package@1.2.3
+
+# Configure Carico's command directory
+carico setup
 
 # Add a dependency to the current project's carico.toml and install it
 carico add some-package

@@ -7,6 +7,7 @@
 #include<string>
 #include<vector>
 #include<unordered_map>
+static int g_error_count=0;
 using std::string;
 struct KeywordEntry{
 	const char* keyword;
@@ -16,6 +17,7 @@ struct CondState{
 	bool in_true_branch;
 	bool skipping;
 	bool has_else;
+	bool parent_skipping;
 };
 class Lexer{
 	friend class Parser;
@@ -26,13 +28,19 @@ public:
 		peekToken=preprocess_token();
 	}
 	~Lexer(){
+		for(auto* token:retiredTokens)tok_free(token);
 		tok_free(current);
 		tok_free(peekToken);
 	}
 	Token* next(){
+		retiredTokens.push_back(current);
 		current=peekToken;
 		peekToken=preprocess_token();
 		return current;
+	}
+	void releaseConsumedTokens(){
+		for(auto* token:retiredTokens)tok_free(token);
+		retiredTokens.clear();
 	}
 	Token* peek(){
 		return peekToken;
@@ -46,27 +54,22 @@ public:
 	}
 	const std::unordered_map<string,int>& get_macros()const{return macros;}
 	bool is_template_instantiation(){
-		int saved_pos=pos,saved_line=line,saved_col=col,saved_bol=bol;
-		Token* saved_current=current;
-		Token* saved_peek=peekToken;
+		if(current->kind!=TOK_DOLLAR)return false;
+		Lexer lookahead(*this);
 		bool result=false;
-		if(saved_current->kind==TOK_DOLLAR){
-			int depth=1;
-			while(depth>0){
-				Token* t=next();
-				if(t->kind==TOK_DOLLAR){
-					depth--;
-					if(depth==0){
-						result=(peekToken->kind==TOK_LPAREN);
-						break;
-					}
-				}else if(t->kind==TOK_EOF){
+		int depth=1;
+		while(depth>0){
+			Token* t=lookahead.next();
+			if(t->kind==TOK_DOLLAR){
+				depth--;
+				if(depth==0){
+					result=(lookahead.peekToken->kind==TOK_LPAREN);
 					break;
 				}
+			}else if(t->kind==TOK_EOF){
+				break;
 			}
 		}
-		pos=saved_pos;line=saved_line;col=saved_col;bol=saved_bol;
-		current=saved_current;peekToken=saved_peek;
 		return result;
 	}
 private:
@@ -80,9 +83,12 @@ private:
 	int pos,line,col,bol;
 	Token* current;
 	Token* peekToken;
+	std::vector<Token*> retiredTokens;
 	std::unordered_map<string,int> macros;
 	std::vector<CondState> cond_stack;
 	static const KeywordEntry keywords[];
+	Lexer(const Lexer& other):source(other.source),filename(other.filename),pos(other.pos),line(other.line),col(other.col),bol(other.bol),current(other.current?new Token(*other.current):nullptr),peekToken(other.peekToken?new Token(*other.peekToken):nullptr),macros(other.macros),cond_stack(other.cond_stack){}
+	Lexer& operator=(const Lexer&)=delete;
 	char advance(){
 		char c=source[pos];
 		if(c=='\0')return c;
@@ -216,6 +222,7 @@ private:
 		if(cur()=='"')advance();
 		else{
 			fprintf(stderr,"%s:%d:%d: error: unterminated string literal\n",filename.c_str(),line,startCol);
+			g_error_count++;
 			return tok_new(TOK_ERROR);
 		}
 		Token* t=tok_new(TOK_STRING_LIT,tmp,line,startCol);
@@ -226,6 +233,7 @@ private:
 		advance();
 		if(cur()=='\0'){
 			fprintf(stderr,"%s:%d:%d: error: unterminated character literal\n",filename.c_str(),line,startCol);
+			g_error_count++;
 			return tok_new(TOK_ERROR);
 		}
 		char c=cur();
@@ -234,6 +242,7 @@ private:
 			char next=cur();
 			if(next=='\0'){
 				fprintf(stderr,"%s:%d:%d: error: unterminated character literal\n",filename.c_str(),line,startCol);
+				g_error_count++;
 				return tok_new(TOK_ERROR);
 			}
 			switch(next){
@@ -252,6 +261,7 @@ private:
 		if(cur()=='\'')advance();
 		else{
 			fprintf(stderr,"%s:%d:%d: error: unterminated character literal\n",filename.c_str(),line,startCol);
+			g_error_count++;
 			return tok_new(TOK_ERROR);
 		}
 		Token* t=tok_new(TOK_CHAR_LIT,string(),line,startCol);
@@ -268,11 +278,7 @@ private:
 				int idx=0;
 				int result=eval_pp_or(tokens,idx);
 				bool parent_skipping=!cond_stack.empty()&&cond_stack.back().skipping;
-				if(result){
-					cond_stack.push_back({true,parent_skipping,false});
-				}else{
-					cond_stack.push_back({false,true,false});
-				}
+				cond_stack.push_back({result!=0,parent_skipping||result==0,false,parent_skipping});
 				continue;
 			}
 			case IK_AT_ELIF:{
@@ -281,11 +287,13 @@ private:
 				tok_free(t);
 				if(cond_stack.empty()){
 					fprintf(stderr,"%s:%d:%d: error: stray '@elif' outside of conditional compilation block\n",filename.c_str(),at_line,at_col);
+					g_error_count++;
 					continue;
 				}
 				auto& state=cond_stack.back();
 				if(state.has_else){
 					fprintf(stderr,"%s:%d:%d: error: '@elif' after '@else'\n",filename.c_str(),at_line,at_col);
+					g_error_count++;
 					continue;
 				}
 				if(state.in_true_branch){
@@ -296,7 +304,7 @@ private:
 					int result=eval_pp_or(tokens,idx);
 					if(result){
 						state.in_true_branch=true;
-						state.skipping=false;
+						state.skipping=state.parent_skipping;
 					}
 				}
 				continue;
@@ -307,11 +315,13 @@ private:
 				tok_free(t);
 				if(cond_stack.empty()){
 					fprintf(stderr,"%s:%d:%d: error: stray '@else' outside of conditional compilation block\n",filename.c_str(),at_line,at_col);
+					g_error_count++;
 					continue;
 				}
 				auto& state=cond_stack.back();
 				if(state.has_else){
 					fprintf(stderr,"%s:%d:%d: error: duplicate '@else'\n",filename.c_str(),at_line,at_col);
+					g_error_count++;
 					continue;
 				}
 				state.has_else=true;
@@ -319,7 +329,7 @@ private:
 					state.skipping=true;
 				}else{
 					state.in_true_branch=true;
-					state.skipping=false;
+					state.skipping=state.parent_skipping;
 				}
 				continue;
 			}
@@ -329,6 +339,7 @@ private:
 				tok_free(t);
 				if(cond_stack.empty()){
 					fprintf(stderr,"%s:%d:%d: error: stray '@end' outside of conditional compilation block\n",filename.c_str(),at_line,at_col);
+					g_error_count++;
 					continue;
 				}
 				cond_stack.pop_back();
@@ -341,11 +352,13 @@ private:
 				while(cur()==' '||cur()=='\t'||cur()=='\r')advance();
 				if(cur()=='\0'||cur()=='\n'){
 					fprintf(stderr,"%s:%d:%d: error: expected macro name after '@macro'\n",filename.c_str(),at_line,at_col);
+					g_error_count++;
 					continue;
 				}
 				int name_start=pos;
 				if(!isalpha(cur())&&cur()!='_'){
 					fprintf(stderr,"%s:%d:%d: error: expected macro name after '@macro'\n",filename.c_str(),at_line,at_col);
+					g_error_count++;
 					continue;
 				}
 				while(isalnum(cur())||cur()=='_')advance();
@@ -394,6 +407,7 @@ private:
 				}
 				if(macros.find(name)!=macros.end()){
 					fprintf(stderr,"%s:%d:%d: error: macro '%s' is already defined\n",filename.c_str(),macro_line,macro_col,name.c_str());
+					g_error_count++;
 				}
 				add_macro(name,ival);
 				continue;
@@ -401,6 +415,7 @@ private:
 			case TOK_EOF:
 				if(!cond_stack.empty()){
 					fprintf(stderr,"%s:%d:%d: error: unclosed '@if' (expected '@end')\n",filename.c_str(),t->line,t->col);
+					g_error_count++;
 					cond_stack.clear();
 				}
 				return t;
